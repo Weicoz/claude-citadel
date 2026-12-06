@@ -209,6 +209,21 @@ custom_rules:
       - "DOMAIN-SUFFIX,my-anthropic-mirror.com"
 ```
 
+### 5. 游戏独立规则组 (`Game`)
+
+`rules/game.list` 是可扩展的游戏域名规则集；在私有 `profile.yaml` 的 `diy_groups` 中新增同名 `Game` 组即可让规则命中独立策略组，不影响其他流量。首批收录《第七史诗》国际服域名，后续游戏直接往 `rules/game.list` 追加域名或 IP 规则即可。
+
+```yaml
+diy_groups:
+  - name: "Game"
+    type: select
+    proxies: ["⚡ 自动择优", "🇭🇰 香港节点", "🇯🇵 日本节点", "🇸🇬 新加坡节点", "🇹🇼 台湾节点", "🇺🇸 美国节点", "🔀 中转节点", "🛟 Fallback", "DIRECT"]
+    remote_rulesets:
+      - "https://fastly.jsdelivr.net/gh/Weicoz/claude-citadel@main/rules/game.list"
+```
+
+Clash / Mihomo 还可在 `network.sniffer` 开启 `parse-pure-ip`，让模拟器的纯 IP HTTPS 流量还原 SNI 后命中域名规则。
+
 ---
 
 ## 二、效果是怎么样（分流拓扑与实际效果）
