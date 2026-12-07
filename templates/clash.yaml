@@ -204,6 +204,7 @@ rules:
 - DOMAIN-SUFFIX,system-stats.com,🌐 海外服务
 - DOMAIN-SUFFIX,pcloud.com,🌐 海外服务
 - DOMAIN-SUFFIX,paseo.sh,🌐 海外服务
+- DOMAIN-SUFFIX,onorca.dev,🌐 海外服务
 - DOMAIN-SUFFIX,obsidian.md,🌐 海外服务
 - DOMAIN-SUFFIX,npmjs.org,🌐 海外服务
 - DOMAIN-SUFFIX,ohmygame.ai,🌐 海外服务

@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent
 TEMPLATES_DIR = ROOT / "templates"
 OUTPUT_DIR = ROOT / "output"
 
-DEFAULT_EXCLUDE_FILTER = "(?i)剩余流量|套餐到期|重置|官网|过期|公告|通知|距离下次|traffic|expire|reset"
+DEFAULT_EXCLUDE_FILTER = "(?i)剩余流量|套餐到期|重置|官网|过期|公告|通知|距离下次|traffic|expire|reset|节点不通|节点频繁故障|发工单|工单|TG频道|频道|群组|客服|故障"
 DEFAULT_PROBE_URL = "http://cp.cloudflare.com/generate_204"
 DEFAULT_EXPECTED_STATUS = "204"
 DEFAULT_TIMEOUT = 4000
@@ -235,6 +235,45 @@ def resolve_node_dialer_proxy(proxy_dict, default_chain=False):
     return "🔀 中转节点" if default_chain else None
 
 
+def proxy_matches_client(proxy_item, client_type):
+    """检查节点是否限定特定客户端（未配置 clients 则全端生效）。"""
+    if not isinstance(proxy_item, dict):
+        return True
+    allowed = proxy_item.get("clients")
+    if not allowed:
+        return True
+    return client_type in allowed
+
+
+def iter_client_rules(raw_rules, client_type):
+    """按客户端筛选规则条目：支持纯字符串（全端生效）或 {rule, clients} 字典。"""
+    for item in raw_rules or []:
+        if isinstance(item, dict):
+            allowed = item.get("clients")
+            if allowed and client_type not in allowed:
+                continue
+            rule_text = item.get("rule")
+            if rule_text:
+                yield str(rule_text)
+        elif item:
+            yield str(item)
+
+
+MOBILE_NO_PROCESS_CLIENTS = frozenset({"clash-mobile", "stash", "loon", "shadowrocket", "qx"})
+STASH_ONLY_BENCHMARK_KEYS = ("benchmark-url", "benchmark-timeout", "benchmark-disabled")
+_PROCESS_RULE_PREFIXES = (
+    "PROCESS-NAME,",
+    "PROCESS-NAME-REGEX,",
+    "PROCESS-PATH,",
+    "PROCESS-PATH-REGEX,",
+)
+
+
+def is_process_rule(raw_rule):
+    """判断规则是否为桌面端进程匹配规则（移动端/iOS NE 无法使用）。"""
+    return str(raw_rule or "").strip().upper().startswith(_PROCESS_RULE_PREFIXES)
+
+
 def extract_diy_groups(profile_data):
     """提取用户自定义 DIY 策略组、独立节点与专属规则。"""
     diy_groups = profile_data.get("diy_groups", []) or []
@@ -273,11 +312,13 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
             "url": r_url,
             "interval": 86400,
         }
-        if client_type == "clash":
+        if client_type in ("clash", "clash-mobile"):
             rp["proxy"] = "🔀 中转节点"
         rule_providers[tag] = rp
         injected_rules.append(f"RULE-SET,{tag},🇺🇸 海外出口")
     for r in claude_cfg.get("rules", []) or []:
+        if client_type in MOBILE_NO_PROCESS_CLIENTS and is_process_rule(r):
+            continue
         formatted = format_clash_stash_rule(r, "🇺🇸 海外出口")
         if formatted:
             injected_rules.append(formatted)
@@ -294,11 +335,13 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
             "url": r_url,
             "interval": 86400,
         }
-        if client_type == "clash":
+        if client_type in ("clash", "clash-mobile"):
             rp["proxy"] = "🔀 中转节点"
         rule_providers[tag] = rp
         injected_rules.append(f"RULE-SET,{tag},DIRECT")
     for r in direct_cfg.get("rules", []) or []:
+        if client_type in MOBILE_NO_PROCESS_CLIENTS and is_process_rule(r):
+            continue
         formatted = format_clash_stash_rule(r, "DIRECT")
         if formatted:
             injected_rules.append(formatted)
@@ -315,17 +358,21 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
             "url": r_url,
             "interval": 86400,
         }
-        if client_type == "clash":
+        if client_type in ("clash", "clash-mobile"):
             rp["proxy"] = "🔀 中转节点"
         rule_providers[tag] = rp
         injected_rules.append(f"RULE-SET,{tag},🔀 中转节点")
     for r in relay_cfg.get("rules", []) or []:
+        if client_type in MOBILE_NO_PROCESS_CLIENTS and is_process_rule(r):
+            continue
         formatted = format_clash_stash_rule(r, "🔀 中转节点")
         if formatted:
             injected_rules.append(formatted)
 
     # 4. 注入 DIY 自定义策略组分流规则
     for g_idx, g_def in enumerate(diy_groups or []):
+        if not proxy_matches_client(g_def, client_type):
+            continue
         g_name = g_def.get("name")
         if not g_name:
             continue
@@ -340,11 +387,13 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
                 "url": r_url,
                 "interval": 86400,
             }
-            if client_type == "clash":
+            if client_type in ("clash", "clash-mobile"):
                 rp["proxy"] = "🔀 中转节点"
             rule_providers[tag] = rp
             injected_rules.append(f"RULE-SET,{tag},{g_name}")
-        for r in g_def.get("rules", []) or []:
+        for r in iter_client_rules(g_def.get("rules"), client_type):
+            if client_type in MOBILE_NO_PROCESS_CLIENTS and is_process_rule(r):
+                continue
             formatted = format_clash_stash_rule(r, g_name)
             if formatted:
                 injected_rules.append(formatted)
@@ -649,8 +698,21 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     custom_rules = profile_data.get("custom_rules", {}) or {}
     # 网络层覆盖：TUN 排除地址与 fake-ip 白名单由 profile 提供，避免把私有地址写进仓库
     net_cfg = profile_data.get("network", {}) or {}
-    if net_cfg.get("tun_exclude_address"):
-        config.setdefault("tun", {})["route-exclude-address"] = list(net_cfg["tun_exclude_address"])
+    base_excludes = list(net_cfg.get("tun_exclude_address") or [])
+    by_client = net_cfg.get("tun_exclude_address_by_client")
+    if isinstance(by_client, dict) and client_type in by_client:
+        config.setdefault("tun", {})["route-exclude-address"] = list(by_client[client_type] or [])
+    elif net_cfg.get("tun_exclude_address"):
+        if client_type in ("stash", "clash-mobile") and net_cfg.get("mobile_tun_exclude_remove"):
+            remove_set = set(net_cfg.get("mobile_tun_exclude_remove") or [])
+            excludes = [cidr for cidr in base_excludes if cidr not in remove_set]
+        else:
+            excludes = base_excludes
+        config.setdefault("tun", {})["route-exclude-address"] = excludes
+    if client_type == "clash-mobile":
+        # Android 非 Root 无法稳定读取进程信息，关闭严格进程探测避免无效开销；放通 ICMP 便于排障
+        config["find-process-mode"] = "off"
+        config.setdefault("tun", {})["disable-icmp-forwarding"] = False
     extra_ns_policy = net_cfg.get("nameserver_policy_extra") or {}
     if isinstance(extra_ns_policy, dict) and extra_ns_policy:
         policy = dict((config.setdefault("dns", {}) or {}).get("nameserver-policy") or {})
@@ -710,6 +772,9 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                 p_copy["dialer-proxy"] = hop
             else:
                 p_copy.pop("dialer-proxy", None)
+            if client_type != "stash":
+                for key in STASH_ONLY_BENCHMARK_KEYS:
+                    p_copy.pop(key, None)
             all_proxies.append(p_copy)
             claude_custom_names.append(p_copy["name"])
 
@@ -723,6 +788,9 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                 p_copy["dialer-proxy"] = hop
             else:
                 p_copy.pop("dialer-proxy", None)
+            if client_type != "stash":
+                for key in STASH_ONLY_BENCHMARK_KEYS:
+                    p_copy.pop(key, None)
             all_proxies.append(p_copy)
             relay_custom_names.append(p_copy["name"])
 
@@ -730,16 +798,28 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     diy_groups = extract_diy_groups(profile_data)
     seen_proxy_names = {p["name"] for p in all_proxies if isinstance(p, dict) and "name" in p}
     for g_def in diy_groups:
+        if not proxy_matches_client(g_def, client_type):
+            continue
         for p in g_def.get("proxies", []) or []:
-            if isinstance(p, dict) and "name" in p and p["name"] not in seen_proxy_names:
+            if not isinstance(p, dict) or not proxy_matches_client(p, client_type):
+                continue
+            if "name" in p and p["name"] not in seen_proxy_names:
                 p_copy = p.copy()
                 hop = resolve_node_dialer_proxy(p_copy, default_chain=False)
-                for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via"]:
+                for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via", "clients"]:
                     p_copy.pop(k, None)
                 if hop:
                     p_copy["dialer-proxy"] = hop
                 else:
                     p_copy.pop("dialer-proxy", None)
+                if client_type == "stash" and str(p_copy.get("type", "")).lower() == "wireguard":
+                    # stash.wiki WireGuard 节点不接收 allowed-ips / udp 字段
+                    p_copy.pop("allowed-ips", None)
+                    p_copy.pop("udp", None)
+                if client_type != "stash":
+                    # benchmark-* 只给 Stash 用：Mihomo 内核不认这些字段
+                    for key in STASH_ONLY_BENCHMARK_KEYS:
+                        p_copy.pop(key, None)
                 all_proxies.append(p_copy)
                 seen_proxy_names.add(p_copy["name"])
 
@@ -870,6 +950,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     custom_relay_def = None
 
     for g_def in diy_groups:
+        if not proxy_matches_client(g_def, client_type):
+            continue
         g_name = g_def.get("name")
         if not g_name:
             continue
@@ -881,10 +963,12 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             continue
 
         g_type = g_def.get("type", "select")
-        has_rules = bool(g_def.get("rules")) or bool(g_def.get("remote_rulesets"))
+        has_rules = any(iter_client_rules(g_def.get("rules"), client_type)) or bool(g_def.get("remote_rulesets"))
 
         g_nodes = []
         for p in g_def.get("proxies", []) or []:
+            if not proxy_matches_client(p, client_type):
+                continue
             if isinstance(p, dict) and "name" in p:
                 g_nodes.append(p["name"])
             elif isinstance(p, str):
@@ -1148,6 +1232,139 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     return apply_custom_rules_clash(config, custom_rules, diy_groups, client_type=client_type)
 
 
+def format_loon_wireguard_line(name, p):
+    """将 WireGuard 节点字典序列化为 Loon 配置行。"""
+    ip_addr = str(p.get("ip", "")).split("/")[0]
+    priv_key = p.get("private-key", "")
+    pub_key = p.get("public-key", "")
+    endpoint = f'{p.get("server", "")}:{p.get("port", "")}'
+    allowed_raw = p.get("allowed-ips", ["0.0.0.0/0"])
+    if isinstance(allowed_raw, (list, tuple)):
+        allowed_str = ", ".join(str(x) for x in allowed_raw)
+    else:
+        allowed_str = str(allowed_raw)
+
+    parts = [f"interface-ip={ip_addr}", f'private-key="{priv_key}"']
+    if p.get("mtu"):
+        parts.append(f"mtu={p['mtu']}")
+    if p.get("keepalive"):
+        parts.append(f"keepalive={p['keepalive']}")
+
+    peer_fields = [
+        f'public-key="{pub_key}"',
+        f'allowed-ips="{allowed_str}"',
+        f"endpoint={endpoint}",
+    ]
+    psk = p.get("pre-shared-key") or p.get("preshared-key")
+    if psk:
+        peer_fields.append(f'preshared-key="{psk}"')
+    parts.append("peers=[{" + ", ".join(peer_fields) + "}]")
+    return f"{name} = wireguard, " + ", ".join(parts)
+
+
+def format_loon_tailscale_line(name, p):
+    """将 Tailscale 节点字典序列化为 Loon (>= 3.5.4) 原生配置行。"""
+    quoted_keys = ("control-url", "auth-key", "server-dns")
+    plain_keys = ("hostname", "exit-node", "path-mode", "mtu", "idle-session-timeout", "ip-mode")
+    bool_keys = (
+        "accept-routes",
+        "accept-dns",
+        "magic-dns",
+        "allow-inbound",
+        "advertise-exit-node",
+        "exit-fake-ip",
+        "udp",
+        "block-quic",
+    )
+    parts = []
+    for key in quoted_keys:
+        val = p.get(key)
+        if val is not None and val != "":
+            parts.append(f'{key}="{val}"')
+    for key in plain_keys:
+        val = p.get(key)
+        if val is not None and val != "":
+            parts.append(f"{key}={val}")
+    for key in bool_keys:
+        val = p.get(key)
+        if val is not None and val != "":
+            parts.append(f"{key}={'true' if val else 'false'}")
+    if parts:
+        return f"{name} = tailscale, " + ", ".join(parts)
+    return f"{name} = tailscale"
+
+
+def _quote_loon_field(val, always_quote=False):
+    text = str(val)
+    if always_quote or any(ch in text for ch in (",", " ", '"')):
+        return '"' + text.replace('"', '\\"') + '"'
+    return text
+
+
+def format_ini_proxy_line(client_type, name, p, hop=None):
+    """将代理节点字典渲染为 Surge / Shadowrocket / Loon / QX 的节点行，保留鉴权参数。"""
+    p_type = str(p.get("type", "socks5")).lower()
+    server = p.get("server", "127.0.0.1")
+    port = p.get("port", 1080)
+    username = p.get("username")
+    password = p.get("password")
+    has_auth = (username not in (None, "")) or (password not in (None, ""))
+    udp_flag = p.get("udp")
+
+    if client_type == "surge":
+        fields = [p_type, str(server), str(port)]
+        if has_auth and p_type in ("socks5", "http", "https"):
+            fields.append(str(username or ""))
+            fields.append(str(password or ""))
+        if p_type == "socks5" and udp_flag is True:
+            fields.append("udp-relay=true")
+        if hop:
+            fields.append(f'underlying-proxy="{hop}"')
+        return f"{name} = " + ", ".join(fields)
+
+    if client_type == "shadowrocket":
+        fields = [p_type, str(server), str(port)]
+        if has_auth and p_type in ("socks5", "http", "https"):
+            fields.append(str(username or ""))
+            fields.append(str(password or ""))
+        if p_type == "socks5" and udp_flag is True:
+            fields.append("udp-relay=true")
+        if hop:
+            fields.append(f'chain="{hop}"')
+        return f"{name} = " + ", ".join(fields)
+
+    if client_type == "loon":
+        if p_type == "wireguard":
+            return format_loon_wireguard_line(name, p)
+        if p_type == "tailscale":
+            return format_loon_tailscale_line(name, p)
+        if p_type in ("socks5", "http", "https"):
+            if has_auth:
+                user_s = _quote_loon_field(username or "")
+                pwd_s = _quote_loon_field(password or "", always_quote=True)
+                parts = [p_type, str(server), str(port), user_s, pwd_s]
+            else:
+                parts = [p_type.capitalize(), str(server), str(port)]
+            if p_type == "socks5" and udp_flag is True:
+                parts.append("udp=true")
+            return f"{name} = " + ",".join(parts)
+        return f"{name} = {p_type.capitalize()},{server},{port}"
+
+    if client_type == "qx":
+        parts = [f"{p_type}={server}:{port}"]
+        if has_auth and p_type in ("socks5", "http", "https"):
+            if username not in (None, ""):
+                parts.append(f"username={username}")
+            if password not in (None, ""):
+                parts.append(f"password={password}")
+        if p_type == "socks5" and udp_flag is True:
+            parts.append("udp-relay=true")
+        parts.append(f"tag={name}")
+        return ", ".join(parts)
+
+    return f"{name} = {p_type}, {server}, {port}"
+
+
 def build_ini_based_client(template_path, profile_data, client_type="surge"):
     """渲染 Surge / Loon / Shadowrocket / Quantumult X 配置。"""
     content = template_path.read_text(encoding="utf-8")
@@ -1158,6 +1375,7 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
     use_relay_chain = claude_cfg.get("use_relay_chain", False)
     claude_custom = claude_cfg.get("custom_proxies", []) or []
     provider_order = resolve_provider_order(relays_cfg)
+    auto_exclude = resolve_auto_exclude(relays_cfg)
     relay_subs = order_by_provider(
         relays_cfg.get("subscriptions", []) or [], provider_order,
         lambda item: item.get("name", "") if isinstance(item, dict) else "")
@@ -1173,78 +1391,57 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
 
     for p in claude_custom:
         name = p.get("name", "Claude_Proxy")
-        p_type = p.get("type", "socks5").lower()
-        server = p.get("server", "127.0.0.1")
-        port = p.get("port", 1080)
         claude_names.append(name)
 
         hop = resolve_node_dialer_proxy(p, default_chain=use_relay_chain)
         if hop:
             claude_chained_map[name] = hop
 
-        if client_type == "surge":
-            chain_opt = f', underlying-proxy="{hop}"' if hop else ""
-            proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt}")
-        elif client_type == "shadowrocket":
-            chain_opt = f', chain="{hop}"' if hop else ""
-            proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt}")
-        elif client_type == "loon":
-            proxy_lines.append(f"{name} = {p_type.capitalize()},{server},{port}")
-        elif client_type == "qx":
-            proxy_lines.append(f"{p_type}={server}:{port}, tag={name}")
+        proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
     for p in relay_custom:
         name = p.get("name", "Relay_Proxy")
         p_type = p.get("type", "ss").lower()
-        server = p.get("server", "127.0.0.1")
-        port = p.get("port", 8388)
 
         hop = resolve_node_dialer_proxy(p, default_chain=False)
-        chain_opt_surge = f', underlying-proxy="{hop}"' if hop else ""
-        chain_opt_sr = f', chain="{hop}"' if hop else ""
 
         # 协议兼容性过滤：跳过 INI 类客户端不支持的现代核心专有协议 (如 AnyTLS)
         if client_type == "surge":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
-                proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt_surge}")
+                proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "shadowrocket":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
-                proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt_sr}")
+                proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "loon":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "wireguard", "hysteria2"]:
                 relay_names.append(name)
-                proxy_lines.append(f"{name} = {p_type.capitalize()},{server},{port}")
+                proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "qx":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan"]:
                 relay_names.append(name)
-                proxy_lines.append(f"{p_type}={server}:{port}, tag={name}")
+                proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
     diy_groups = extract_diy_groups(profile_data)
     seen_diy_names = set()
     for g_def in diy_groups:
+        if not proxy_matches_client(g_def, client_type):
+            continue
         for p in g_def.get("proxies", []) or []:
-            if not isinstance(p, dict):
+            if not isinstance(p, dict) or not proxy_matches_client(p, client_type):
                 continue
             name = p.get("name", "DIY_Proxy")
             if name in seen_diy_names:
                 continue
-            seen_diy_names.add(name)
             p_type = p.get("type", "socks5").lower()
-            server = p.get("server", "127.0.0.1")
-            port = p.get("port", 1080)
+            if client_type == "qx" and p_type == "wireguard":
+                continue
+            if p_type == "tailscale" and client_type != "loon":
+                continue
+            seen_diy_names.add(name)
             hop = resolve_node_dialer_proxy(p, default_chain=False)
-            chain_opt_surge = f', underlying-proxy="{hop}"' if hop else ""
-            chain_opt_sr = f', chain="{hop}"' if hop else ""
-            if client_type == "surge":
-                proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt_surge}")
-            elif client_type == "shadowrocket":
-                proxy_lines.append(f"{name} = {p_type}, {server}, {port}{chain_opt_sr}")
-            elif client_type == "loon":
-                proxy_lines.append(f"{name} = {p_type.capitalize()},{server},{port}")
-            elif client_type == "qx":
-                proxy_lines.append(f"{p_type}={server}:{port}, tag={name}")
+            proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
     # 2. 插入节点
     if client_type in ["surge", "shadowrocket", "loon"]:
@@ -1254,8 +1451,38 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
 
     # 3. 插入远程订阅
     if client_type == "loon":
-        remote_lines = [f"{s.get('name', f'sub_{i}')} = {s['url']}" for i, s in enumerate(relay_subs, 1) if s.get("url")]
+        remote_lines = []
+        loon_sub_names = []
+        loon_auto_subs = []
+        for i, s in enumerate(relay_subs, 1):
+            if s.get("url"):
+                s_name = s.get("name", f"sub_{i}")
+                remote_lines.append(f"{s_name} = {s['url']}")
+                loon_sub_names.append(s_name)
+                if not is_excluded_from_auto(s_name, auto_exclude):
+                    loon_auto_subs.append(s_name)
         content = content.replace("[Remote Proxy]\n", "[Remote Proxy]\n" + "\n".join(remote_lines) + "\n")
+        if loon_sub_names:
+            sub_csv = ",".join(loon_sub_names)
+            content = content.replace(
+                "🔀 中转节点 = select,⚡ 自动择优,🛟 Fallback",
+                f"🔀 中转节点 = select,{sub_csv},⚡ 自动择优,🛟 Fallback",
+            )
+        if loon_auto_subs:
+            auto_csv = ",".join(loon_auto_subs)
+            content = content.replace(
+                "⚡ 自动择优 = url-test,url=",
+                f"⚡ 自动择优 = url-test,{auto_csv},url=",
+            )
+            has_custom_fallback = any(
+                g.get("name") in ["🛟 Fallback", "Fallback"] and g.get("proxies")
+                for g in diy_groups
+            )
+            if not has_custom_fallback:
+                content = content.replace(
+                    "🛟 Fallback = fallback,url=",
+                    f"🛟 Fallback = fallback,{auto_csv},url=",
+                )
         # 填充 Loon 的 [Proxy Chain]
         chain_lines = []
         for name, hop in claude_chained_map.items():
@@ -1324,13 +1551,21 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                     content = content.replace("fallback=🛟 Fallback, server-tag-regex=.*,", f"fallback=🛟 Fallback, {', '.join(fb_nodes)},")
 
         for g_def in diy_groups:
+            if not proxy_matches_client(g_def, client_type):
+                continue
             g_name = g_def.get("name")
             if not g_name or g_name in ["🛟 Fallback", "Fallback", "🔀 中转节点"]:
                 continue
             g_type = g_def.get("type", "select")
-            has_rules = bool(g_def.get("rules")) or bool(g_def.get("remote_rulesets"))
+            has_rules = any(iter_client_rules(g_def.get("rules"), client_type)) or bool(g_def.get("remote_rulesets"))
             g_nodes = []
             for p in g_def.get("proxies", []) or []:
+                if not proxy_matches_client(p, client_type):
+                    continue
+                if isinstance(p, dict) and client_type == "qx" and p.get("type", "").lower() == "wireguard":
+                    continue
+                if isinstance(p, dict) and p.get("type", "").lower() == "tailscale" and client_type != "loon":
+                    continue
                 if isinstance(p, dict) and "name" in p:
                     g_nodes.append(p["name"])
                 elif isinstance(p, str):
@@ -1340,6 +1575,10 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                 for p_name in relay_names:
                     if re.search(pat, p_name) and p_name not in g_nodes:
                         g_nodes.append(p_name)
+
+            if g_def.get("filter") and not g_nodes and not has_rules:
+                # 全部过滤命中的节点均为 INI 不支持协议（如 AnyTLS）时跳过，避免生成退化为 DIRECT 的空策略组
+                continue
 
             if has_rules and "DIRECT" not in g_nodes:
                 # 同上：DIRECT 放末尾，避免自定义路由组的默认项被直连顶掉
@@ -1355,10 +1594,19 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                     diy_line = f"{g_name} = select, {target_str}"
                 content = content.replace("🔗 直连改道", f"{diy_line}\n🔗 直连改道")
             elif client_type == "qx":
+                qx_nodes = [
+                    "direct" if n.upper() == "DIRECT" else ("reject" if n.upper() == "REJECT" else n)
+                    for n in g_nodes
+                ]
                 if g_type == "url-test":
-                    diy_line = f"url-test={g_name}, {', '.join(g_nodes)}, url={DEFAULT_PROBE_URL}, interval={DEFAULT_PRIMARY_INTERVAL}, tolerance={DEFAULT_TOLERANCE}"
+                    diy_line = (
+                        f"url-latency-benchmark={g_name}, {', '.join(qx_nodes)}, "
+                        f"check-interval={DEFAULT_PRIMARY_INTERVAL}, tolerance={DEFAULT_TOLERANCE}, "
+                        f"check-url={DEFAULT_PROBE_URL}, "
+                        f"img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Auto.png"
+                    )
                 else:
-                    target_str = ", ".join(g_nodes)
+                    target_str = ", ".join(qx_nodes)
                     diy_line = f"static={g_name}, {target_str}, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Round_Robin.png"
                 content = content.replace("static=🔗 直连改道", f"{diy_line}\nstatic=🔗 直连改道")
 
@@ -1366,8 +1614,10 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
     injected_rules = []
     loon_remote = []
     qx_remote = []
-    if custom_rules:
+    if custom_rules or diy_groups:
         def format_rule_for_client(r_text, default_tgt):
+            if client_type in MOBILE_NO_PROCESS_CLIENTS and is_process_rule(r_text):
+                return None
             if client_type == "qx":
                 return format_qx_rule(r_text, default_tgt)
             else:
@@ -1417,6 +1667,8 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
 
         # DIY 规则与远端规则集 (支持自定义任何策略组、任意节点与分流)
         for g_idx, g_def in enumerate(diy_groups or []):
+            if not proxy_matches_client(g_def, client_type):
+                continue
             g_name = g_def.get("name")
             if not g_name:
                 continue
@@ -1429,7 +1681,7 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                     injected_rules.append(f"RULE-SET,{r_url},{g_name}")
                 elif client_type == "qx":
                     qx_remote.append(f"{r_url}, tag={tag}, force-remote-spec=true")
-            for r in g_def.get("rules", []) or []:
+            for r in iter_client_rules(g_def.get("rules"), client_type):
                 fmt = format_rule_for_client(r, g_name)
                 if fmt:
                     injected_rules.append(fmt)
@@ -1481,7 +1733,7 @@ def validate_with_mihomo(config_path):
 
 def publish_all_to_gist(gist_id, output_files, gh_token=None):
     """将所有客户端配置同步发布至 Secret Gist。"""
-    log(f"正在发布全量 6 客户端配置到 Gist ({gist_id}) ...")
+    log(f"正在发布全量 {len(output_files)} 份客户端配置到 Gist ({gist_id}) ...")
     payload = {"files": {}}
     for filename, path in output_files.items():
         payload["files"][filename] = {"content": path.read_text(encoding="utf-8")}
@@ -1545,6 +1797,7 @@ def main():
 
     output_files = {
         "claude-citadel-clash.yaml": OUTPUT_DIR / "claude-citadel-clash.yaml",
+        "claude-citadel-clash-mobile.yaml": OUTPUT_DIR / "claude-citadel-clash-mobile.yaml",
         "claude-citadel-stash.yaml": OUTPUT_DIR / "claude-citadel-stash.yaml",
         "claude-citadel-surge.conf": OUTPUT_DIR / "claude-citadel-surge.conf",
         "claude-citadel-loon.conf": OUTPUT_DIR / "claude-citadel-loon.conf",
@@ -1557,6 +1810,11 @@ def main():
     clash_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash")
     with open(output_files["claude-citadel-clash.yaml"], "w", encoding="utf-8") as f:
         yaml.dump(clash_cfg, f, allow_unicode=True, sort_keys=False)
+
+    log("正在渲染移动端 Clash / Mihomo 配置...")
+    clash_mobile_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash-mobile")
+    with open(output_files["claude-citadel-clash-mobile.yaml"], "w", encoding="utf-8") as f:
+        yaml.dump(clash_mobile_cfg, f, allow_unicode=True, sort_keys=False)
 
     log("正在渲染 Stash 配置...")
     stash_cfg = build_clash_stash(TEMPLATES_DIR / "stash.yaml", profile_data, client_type="stash")
@@ -1573,12 +1831,13 @@ def main():
     # 3. 离线内核校验
     if not args.skip_validation:
         ok_clash = validate_with_mihomo(output_files["claude-citadel-clash.yaml"])
+        ok_clash_mobile = validate_with_mihomo(output_files["claude-citadel-clash-mobile.yaml"])
         ok_stash = validate_with_mihomo(output_files["claude-citadel-stash.yaml"])
-        if not (ok_clash and ok_stash):
+        if not (ok_clash and ok_clash_mobile and ok_stash):
             log("配置内核检验未通过，紧急熔断终止，未发布到任何远程端！", "ERROR")
             sys.exit(1)
 
-    log("全平台 6 大客户端配置全部生成完毕！", "SUCCESS")
+    log("全平台客户端配置全部生成完毕！", "SUCCESS")
 
     if args.publish_gist:
         success = publish_all_to_gist(args.publish_gist, output_files)

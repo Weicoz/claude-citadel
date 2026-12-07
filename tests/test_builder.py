@@ -1108,5 +1108,457 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                     )
                     self.assertEqual(rules.count(rule), 1, f"{client} 缺少或重复规则: {rule}")
 
+    def test_onorca_overseas_service_rule(self):
+        """onorca.dev（含 relay.onorca.dev）全端归入 🌐 海外服务且位于兜底规则之前。"""
+        for client in ("clash", "clash-mobile", "stash", "surge", "loon", "shadowrocket", "qx"):
+            with self.subTest(client=client):
+                if client in ("clash", "clash-mobile", "stash"):
+                    tpl = TEMPLATES_DIR / ("clash.yaml" if client == "clash-mobile" else f"{client}.yaml")
+                    rules = build_clash_stash(tpl, {}, client)["rules"]
+                else:
+                    output = build_ini_based_client(TEMPLATES_DIR / f"{client}.conf", {}, client)
+                    section = "[filter_local]" if client == "qx" else "[Rule]"
+                    rules = output.split(section, 1)[1].splitlines()
+                rule = (
+                    "host-suffix, onorca.dev, 🌐 海外服务"
+                    if client == "qx"
+                    else "DOMAIN-SUFFIX,onorca.dev,🌐 海外服务"
+                )
+                self.assertEqual(rules.count(rule), 1, f"{client} 缺少或重复规则: {rule}")
+                fallback_idx = next(
+                    i for i, line in enumerate(rules)
+                    if line.startswith(("MATCH,", "FINAL,", "final,"))
+                )
+                self.assertLess(rules.index(rule), fallback_idx, f"{client} 规则位于兜底规则之后")
+
+    def test_mobile_clash_stash_loon_wireguard_isolation(self):
+        """桌面 Clash 保留本地直连排除；移动端 Stash / Loon / Android Clash-Bettbox 下发 WireGuard 并移除虚拟网段排除。"""
+        dummy_priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        dummy_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="
+        profile = {
+            "network": {
+                "tun_exclude_address": [
+                    "198.51.100.10/32",
+                    "10.10.10.0/24",
+                    "10.20.20.0/24",
+                ],
+                "mobile_tun_exclude_remove": ["10.10.10.0/24"],
+            },
+            "diy_groups": [
+                {
+                    "name": "🕸️ 私有组网",
+                    "type": "select",
+                    "remote_rulesets": ["https://raw.githubusercontent.com/test/mesh.yaml"],
+                    "proxies": [
+                        {
+                            "name": "EasyTier SOCKS5",
+                            "type": "socks5",
+                            "server": "127.0.0.1",
+                            "port": 10808,
+                            "clients": ["clash", "surge"],
+                        },
+                        {
+                            "name": "EasyTier WG",
+                            "type": "wireguard",
+                            "server": "198.51.100.10",
+                            "port": 51820,
+                            "ip": "10.10.11.2",
+                            "private-key": dummy_priv,
+                            "public-key": dummy_pub,
+                            "allowed-ips": ["10.10.10.0/24", "10.10.11.0/24"],
+                            "udp": True,
+                            "mtu": 1380,
+                            "keepalive": 25,
+                            "benchmark-url": "http://10.10.10.10/",
+                            "benchmark-timeout": 5,
+                            "clients": ["stash", "loon"],
+                        },
+                        {
+                            "name": "EasyTier WG",
+                            "type": "wireguard",
+                            "server": "198.51.100.10",
+                            "port": 51820,
+                            "ip": "10.10.11.3",
+                            "private-key": dummy_priv,
+                            "public-key": dummy_pub,
+                            "allowed-ips": ["10.10.10.0/24", "10.10.11.0/24"],
+                            "udp": True,
+                            "mtu": 1380,
+                            "keepalive": 25,
+                            "benchmark-url": "http://10.10.10.10/",
+                            "benchmark-timeout": 5,
+                            "benchmark-disabled": True,
+                            "clients": ["clash-mobile"],
+                        },
+                    ],
+                    "rules": [
+                        {"rule": "IP-CIDR,10.20.20.0/24,no-resolve", "clients": ["clash", "surge"]},
+                        "IP-CIDR,10.10.10.0/24,no-resolve",
+                        {"rule": "PROCESS-NAME,easytier-core,DIRECT", "clients": ["clash", "surge"]},
+                    ],
+                }
+            ],
+        }
+
+        # 1. 桌面 Clash 与 Surge 保留全部桌面入口及公司网/进程规则
+        clash_cfg = build_clash_stash(self.clash_tpl, profile, "clash")
+        self.assertEqual(
+            clash_cfg["tun"]["route-exclude-address"],
+            ["198.51.100.10/32", "10.10.10.0/24", "10.20.20.0/24"],
+        )
+        self.assertEqual([p["name"] for p in clash_cfg["proxies"]], ["EasyTier SOCKS5"])
+        self.assertNotIn("clients", clash_cfg["proxies"][0])
+        self.assertEqual(clash_cfg["find-process-mode"], "strict")
+        self.assertIn("IP-CIDR,10.20.20.0/24,🕸️ 私有组网,no-resolve", clash_cfg["rules"])
+        self.assertIn("IP-CIDR,10.10.10.0/24,🕸️ 私有组网,no-resolve", clash_cfg["rules"])
+        self.assertIn("PROCESS-NAME,easytier-core,DIRECT", clash_cfg["rules"])
+
+        surge_out = build_ini_based_client(self.surge_tpl, profile, "surge")
+        self.assertIn("EasyTier SOCKS5 = socks5, 127.0.0.1, 10808", surge_out)
+        self.assertIn("🕸️ 私有组网 = select, EasyTier SOCKS5, DIRECT", surge_out)
+        self.assertIn("IP-CIDR,10.20.20.0/24,🕸️ 私有组网,no-resolve", surge_out)
+        self.assertIn("PROCESS-NAME,easytier-core,DIRECT", surge_out)
+
+        # 2. Android Clash / Bettbox (clash-mobile) 移除 10.10.10.0/24 排除、开启 ICMP、过滤公司网规则
+        mobile_cfg = build_clash_stash(self.clash_tpl, profile, "clash-mobile")
+        self.assertEqual(
+            mobile_cfg["tun"]["route-exclude-address"],
+            ["198.51.100.10/32", "10.20.20.0/24"],
+        )
+        self.assertEqual(mobile_cfg["find-process-mode"], "off")
+        self.assertIs(mobile_cfg["tun"]["disable-icmp-forwarding"], False)
+        self.assertEqual([p["name"] for p in mobile_cfg["proxies"]], ["EasyTier WG"])
+        m_wg = mobile_cfg["proxies"][0]
+        self.assertEqual(m_wg["ip"], "10.10.11.3")
+        self.assertEqual(m_wg["keepalive"], 25)
+        self.assertIs(m_wg["udp"], True)
+        self.assertIn("allowed-ips", m_wg)
+        self.assertNotIn("clients", m_wg)
+        for key in ("benchmark-url", "benchmark-timeout", "benchmark-disabled"):
+            self.assertNotIn(key, m_wg, "benchmark-* 仅 Stash 使用，其他客户端必须剥离")
+        self.assertIn("IP-CIDR,10.10.10.0/24,🕸️ 私有组网,no-resolve", mobile_cfg["rules"])
+        self.assertTrue(all("10.20.20.0/24" not in r for r in mobile_cfg["rules"]))
+        self.assertNotIn("PROCESS-NAME,easytier-core,DIRECT", mobile_cfg["rules"])
+        for rp in mobile_cfg["rule-providers"].values():
+            self.assertEqual(rp.get("proxy"), "🔀 中转节点")
+
+        # 3. Stash 移除 10.10.10.0/24 排除、剔除 allowed-ips/udp、过滤公司网规则
+        stash_cfg = build_clash_stash(self.stash_tpl, profile, "stash")
+        self.assertEqual(
+            stash_cfg["tun"]["route-exclude-address"],
+            ["198.51.100.10/32", "10.20.20.0/24"],
+        )
+        self.assertEqual([p["name"] for p in stash_cfg["proxies"]], ["EasyTier WG"])
+        s_wg = stash_cfg["proxies"][0]
+        self.assertEqual(s_wg["ip"], "10.10.11.2")
+        self.assertEqual(s_wg["keepalive"], 25)
+        self.assertEqual(s_wg["mtu"], 1380)
+        self.assertNotIn("allowed-ips", s_wg)
+        self.assertNotIn("udp", s_wg)
+        self.assertNotIn("clients", s_wg)
+        self.assertEqual(s_wg["benchmark-url"], "http://10.10.10.10/")
+        self.assertEqual(s_wg["benchmark-timeout"], 5)
+        self.assertIn("IP-CIDR,10.10.10.0/24,🕸️ 私有组网,no-resolve", stash_cfg["rules"])
+        self.assertTrue(all("10.20.20.0/24" not in r for r in stash_cfg["rules"]))
+        self.assertNotIn("PROCESS-NAME,easytier-core,DIRECT", stash_cfg["rules"])
+
+        # 4. Loon 无引号 endpoint + keepalive=25 + 过滤桌面规则
+        loon_out = build_ini_based_client(self.loon_tpl, profile, "loon")
+        expected_wg = (
+            f'EasyTier WG = wireguard, interface-ip=10.10.11.2, '
+            f'private-key="{dummy_priv}", mtu=1380, keepalive=25, '
+            f'peers=[{{public-key="{dummy_pub}", allowed-ips="10.10.10.0/24, 10.10.11.0/24", '
+            f'endpoint=198.51.100.10:51820}}]'
+        )
+        self.assertIn(expected_wg, loon_out)
+        self.assertNotIn("EasyTier SOCKS5", loon_out)
+        self.assertIn("🕸️ 私有组网 = select, EasyTier WG, DIRECT", loon_out)
+        self.assertIn("IP-CIDR,10.10.10.0/24,🕸️ 私有组网,no-resolve", loon_out)
+        self.assertNotIn("10.20.20.0/24", loon_out)
+        self.assertNotIn("PROCESS-NAME,easytier-core,DIRECT", loon_out)
+
+        # 5. mihomo 静态校验 clash-mobile 与 stash
+        for cfg in (mobile_cfg, stash_cfg):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+                yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+                tmp_path = Path(f.name)
+            try:
+                self.assertTrue(validate_with_mihomo(tmp_path))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def test_diy_group_clients_isolation(self):
+        """diy_groups 配置 clients 时，仅目标客户端注入节点、策略组与置顶规则。"""
+        profile = {
+            "diy_groups": [
+                {
+                    "name": "🕸️ Tailscale",
+                    "type": "select",
+                    "clients": ["clash-mobile", "stash", "loon"],
+                    "proxies": [
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "clash-mobile",
+                            "udp": True,
+                            "clients": ["clash-mobile"],
+                        },
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "stash-mobile",
+                            "clients": ["stash"],
+                        },
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "loon-mobile",
+                            "accept-routes": True,
+                            "magic-dns": True,
+                            "udp": True,
+                            "clients": ["loon"],
+                        },
+                    ],
+                    "rules": ["IP-CIDR,100.64.0.0/10,no-resolve"],
+                }
+            ]
+        }
+
+        clash_cfg = build_clash_stash(self.clash_tpl, profile, "clash")
+        self.assertNotIn("Tailscale", [p.get("name") for p in clash_cfg.get("proxies", [])])
+        self.assertNotIn("🕸️ Tailscale", [g.get("name") for g in clash_cfg.get("proxy-groups", [])])
+        self.assertNotIn("IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve", clash_cfg["rules"])
+
+        for client, tpl in (
+            ("surge", self.surge_tpl),
+            ("shadowrocket", self.shadowrocket_tpl),
+            ("qx", self.qx_tpl),
+        ):
+            ini_out = build_ini_based_client(tpl, profile, client)
+            self.assertNotIn("🕸️ Tailscale", ini_out, f"{client} 不应注入移动端专属 DIY 组")
+            self.assertNotIn("Tailscale =", ini_out, f"{client} 不应注入 Tailscale 节点")
+
+        loon_out = build_ini_based_client(self.loon_tpl, profile, "loon")
+        self.assertIn(
+            "Tailscale = tailscale, hostname=loon-mobile, accept-routes=true, magic-dns=true, udp=true",
+            loon_out,
+        )
+        self.assertIn("🕸️ Tailscale = select, Tailscale, DIRECT", loon_out)
+        loon_rules = loon_out.split("[Rule]", 1)[1].splitlines()
+        diy_rule = "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve"
+        self.assertIn(diy_rule, loon_rules)
+        final_idx = next(i for i, line in enumerate(loon_rules) if line.startswith("FINAL,"))
+        self.assertLess(loon_rules.index(diy_rule), final_idx)
+
+        for client, tpl, expected_host in (
+            ("clash-mobile", self.clash_tpl, "clash-mobile"),
+            ("stash", self.stash_tpl, "stash-mobile"),
+        ):
+            cfg = build_clash_stash(tpl, profile, client)
+            ts_proxies = [p for p in cfg["proxies"] if p.get("name") == "Tailscale"]
+            self.assertEqual(len(ts_proxies), 1, f"{client} 缺少 Tailscale 节点")
+            self.assertEqual(ts_proxies[0].get("type"), "tailscale")
+            self.assertEqual(ts_proxies[0].get("hostname"), expected_host)
+            self.assertNotIn("clients", ts_proxies[0])
+            if client == "clash-mobile":
+                self.assertIs(ts_proxies[0].get("udp"), True)
+
+            ts_group = next((g for g in cfg["proxy-groups"] if g.get("name") == "🕸️ Tailscale"), None)
+            self.assertIsNotNone(ts_group, f"{client} 缺少 🕸️ Tailscale 策略组")
+            self.assertEqual(ts_group["proxies"], ["Tailscale", "DIRECT"])
+
+            tpl_rule = "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+            self.assertIn(diy_rule, cfg["rules"])
+            self.assertIn(tpl_rule, cfg["rules"])
+            self.assertLess(cfg["rules"].index(diy_rule), cfg["rules"].index(tpl_rule))
+
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+                yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+                tmp_path = Path(f.name)
+            try:
+                self.assertTrue(validate_with_mihomo(tmp_path))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def test_stash_dns_and_mobile_process_rule_hygiene(self):
+        """Stash DNS 符合官方规范；移动端剔除桌面进程规则；非 Stash 端剔除全部 benchmark-* 字段。"""
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": False,
+                "custom_proxies": [
+                    {
+                        "name": "🇺🇸 测试出口",
+                        "type": "socks5",
+                        "server": "198.51.100.1",
+                        "port": 1080,
+                        "benchmark-url": "http://cp.cloudflare.com/generate_204",
+                        "benchmark-timeout": 10,
+                    }
+                ],
+            },
+            "relays": {
+                "custom_proxies": [
+                    {
+                        "name": "[Amy] 🇭🇰 香港 01",
+                        "type": "anytls",
+                        "server": "198.51.100.2",
+                        "port": 443,
+                        "password": "pw",
+                        "benchmark-url": "http://www.apple.com/library/test/success.html",
+                        "benchmark-timeout": 10,
+                    }
+                ]
+            },
+            "custom_rules": {
+                "direct": {
+                    "rules": [
+                        "PROCESS-NAME,UURemote.exe",
+                        "PROCESS-NAME-REGEX,^UURemote.*$",
+                        "DOMAIN,app.example.com",
+                    ]
+                }
+            },
+            "diy_groups": [
+                {
+                    "name": "🕸️ Tailscale",
+                    "type": "select",
+                    "clients": ["clash-mobile", "stash"],
+                    "proxies": [
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "stash-mobile",
+                            "benchmark-url": "http://100.64.0.10/",
+                            "benchmark-timeout": 5,
+                            "clients": ["stash"],
+                        },
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "clash-mobile",
+                            "benchmark-url": "http://100.64.0.10/",
+                            "benchmark-timeout": 5,
+                            "clients": ["clash-mobile"],
+                        },
+                    ],
+                    "rules": ["IP-CIDR,100.64.0.0/10,no-resolve"],
+                }
+            ],
+        }
+
+        stash = build_clash_stash(self.stash_tpl, profile, "stash")
+        dns = stash["dns"]
+        self.assertNotIn("direct-nameserver", dns)
+        self.assertNotIn("respect-rules", dns)
+        self.assertNotIn("follow-rule", dns)
+        self.assertEqual(dns["default-nameserver"], ["223.5.5.5", "119.29.29.29"])
+        self.assertEqual(dns["proxy-server-nameserver"], ["223.5.5.5", "119.29.29.29"])
+        self.assertEqual(
+            dns["nameserver"],
+            ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+        )
+        self.assertFalse(any(r.startswith(("PROCESS-NAME-REGEX,", "PROCESS-PATH-REGEX,")) for r in stash["rules"]))
+        self.assertFalse(any("UURemote" in r for r in stash["rules"]))
+        self.assertIn("DOMAIN,app.example.com,DIRECT", stash["rules"])
+
+        stash_ts = next(p for p in stash["proxies"] if p["name"] == "Tailscale")
+        self.assertEqual(stash_ts["benchmark-url"], "http://100.64.0.10/")
+        self.assertEqual(stash_ts["benchmark-timeout"], 5)
+
+        clash = build_clash_stash(self.clash_tpl, profile, "clash")
+        mobile = build_clash_stash(self.clash_tpl, profile, "clash-mobile")
+        self.assertIn("PROCESS-NAME,UURemote.exe,DIRECT", clash["rules"])
+        self.assertFalse(any("UURemote" in r for r in mobile["rules"]))
+        for label, cfg in (("clash", clash), ("clash-mobile", mobile)):
+            for p in cfg["proxies"]:
+                self.assertNotIn("benchmark-url", p, f"{label} 节点不应残留 benchmark-url: {p['name']}")
+                self.assertNotIn("benchmark-timeout", p, f"{label} 节点不应残留 benchmark-timeout: {p['name']}")
+
+        surge = build_ini_based_client(self.surge_tpl, profile, "surge")
+        self.assertIn("PROCESS-NAME,UURemote.exe,DIRECT", surge)
+        for client, tpl in (("loon", self.loon_tpl), ("shadowrocket", self.shadowrocket_tpl), ("qx", self.qx_tpl)):
+            ini_out = build_ini_based_client(tpl, profile, client)
+            self.assertNotIn("UURemote", ini_out, f"{client} 不应注入桌面进程规则")
+
+    def test_ini_exit_auth_loon_groups_qx_syntax_and_skip_proxy(self):
+        """INI 四端保留出口鉴权、Loon 策略组接入订阅、国内 DoH、skip-proxy 放通组网段、QX 语法与过滤公告节点。"""
+        import build as build_module
+
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "custom_proxies": [
+                    {
+                        "name": "测试出口 SOCKS5",
+                        "type": "socks5",
+                        "server": "198.51.100.1",
+                        "port": 1080,
+                        "username": "u_test",
+                        "password": "p_secret",
+                        "udp": False,
+                    },
+                    {
+                        "name": "测试出口 HTTP",
+                        "type": "http",
+                        "server": "198.51.100.1",
+                        "port": 8080,
+                        "username": "u_test",
+                        "password": "p_secret",
+                    },
+                ],
+            },
+            "relays": {
+                "exclude_from_auto": ["sub_excluded"],
+                "subscriptions": [
+                    {"name": "sub_a", "url": "https://sub.example.com/a"},
+                    {"name": "sub_excluded", "url": "https://sub.example.com/ex"},
+                ],
+                "custom_proxies": [
+                    {"name": "[Amy] 香港 01", "type": "anytls", "server": "198.51.100.9", "port": 443, "password": "pw"}
+                ],
+            },
+            "diy_groups": [
+                {"name": "⚡ Amy 自动择优", "type": "url-test", "filter": "(?i)Amy"},
+                {"name": "✈️ Amy", "type": "select", "proxies": [], "filter": "(?i)Amy"},
+                {"name": "⚡ 测试测速组", "type": "url-test", "proxies": ["DIRECT"]},
+            ],
+        }
+
+        surge = build_ini_based_client(self.surge_tpl, profile, "surge")
+        self.assertIn('测试出口 SOCKS5 = socks5, 198.51.100.1, 1080, u_test, p_secret, underlying-proxy="🔀 中转节点"', surge)
+        self.assertIn('测试出口 HTTP = http, 198.51.100.1, 8080, u_test, p_secret, underlying-proxy="🔀 中转节点"', surge)
+        self.assertIn("doh-server = https://dns.alidns.com/dns-query, https://doh.pub/dns-query", surge)
+        surge_skip = next(l for l in surge.splitlines() if l.startswith("skip-proxy"))
+        self.assertNotIn("10.0.0.0/8", surge_skip)
+        self.assertNotIn("100.64.0.0/10", surge_skip)
+        self.assertNotIn("⚡ Amy 自动择优", surge)
+        self.assertNotIn("✈️ Amy", surge)
+
+        loon = build_ini_based_client(self.loon_tpl, profile, "loon")
+        self.assertIn('测试出口 SOCKS5 = socks5,198.51.100.1,1080,u_test,"p_secret"', loon)
+        self.assertIn('测试出口 HTTP = http,198.51.100.1,8080,u_test,"p_secret"', loon)
+        self.assertIn("doh-server = https://dns.alidns.com/dns-query,https://doh.pub/dns-query", loon)
+        self.assertIn("🔀 中转节点 = select,sub_a,sub_excluded,⚡ 自动择优,🛟 Fallback", loon)
+        self.assertIn("⚡ 自动择优 = url-test,sub_a,url=", loon)
+        self.assertIn("🛟 Fallback = fallback,sub_a,url=", loon)
+        self.assertNotIn("⚡ Amy 自动择优", loon)
+
+        sr = build_ini_based_client(self.shadowrocket_tpl, profile, "shadowrocket")
+        self.assertIn('测试出口 SOCKS5 = socks5, 198.51.100.1, 1080, u_test, p_secret, chain="🔀 中转节点"', sr)
+        sr_skip = next(l for l in sr.splitlines() if l.startswith("skip-proxy"))
+        self.assertNotIn("100.64.0.0/10", sr_skip)
+        self.assertNotIn("⚡ Amy 自动择优", sr)
+
+        qx = build_ini_based_client(self.qx_tpl, profile, "qx")
+        self.assertIn("socks5=198.51.100.1:1080, username=u_test, password=p_secret, tag=测试出口 SOCKS5", qx)
+        self.assertIn("http=198.51.100.1:8080, username=u_test, password=p_secret, tag=测试出口 HTTP", qx)
+        self.assertIn("url-latency-benchmark=⚡ 测试测速组, direct, check-interval=", qx)
+        self.assertNotIn("url-test=", qx)
+        self.assertNotIn("⚡ Amy 自动择优", qx)
+
+        for junk in ("⚠️节点不通请发工单", "⚠️节点频繁故障请发工单", "📣 TG频道｜@example_channel"):
+            self.assertIsNotNone(build_module._EXCLUDE_NAME_RE.search(junk), f"应过滤公告假节点: {junk}")
+
+
 if __name__ == "__main__":
     unittest.main()
