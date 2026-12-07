@@ -361,7 +361,22 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
         seen.add(r)
         deduped.append(r)
 
-    config["rules"] = deduped + rules
+    merged = deduped + rules
+    final_rules = []
+    for r in (custom_rules.get("final", {}) or {}).get("rules", []) or []:
+        if client_type != "clash" and str(r).strip().upper().startswith("PROCESS-NAME"):
+            continue
+        formatted = format_clash_stash_rule(r, "DIRECT")
+        if formatted and formatted not in merged and formatted not in final_rules:
+            final_rules.append(formatted)
+    if final_rules:
+        match_at = next(
+            (i for i, r in enumerate(merged) if str(r).strip().upper().startswith("MATCH")),
+            len(merged),
+        )
+        merged[match_at:match_at] = final_rules
+
+    config["rules"] = merged
     config["rule-providers"] = rule_providers
     return config
 
@@ -891,6 +906,9 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             # DIRECT 只作为兜底放在末尾：放首位会变成默认项，带规则的自定义组会静默走直连
             proxies_list = [n for n in g_nodes if n != "DIRECT"] + ["DIRECT"] if g_nodes else ["DIRECT"]
             grp_dict["proxies"] = proxies_list
+            for key in ("use", "include-all", "include-all-proxies", "include-all-providers"):
+                if key in g_def:
+                    grp_dict[key] = g_def[key]
             custom_routing_groups.append(grp_dict)
 
     relay_proxies_summary = ["⚡ 自动择优", "🛟 Fallback"]

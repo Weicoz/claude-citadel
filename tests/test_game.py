@@ -46,6 +46,11 @@ class TestGameRouting(unittest.TestCase):
                     "skip-domain": ["+.push.apple.com"],
                 }
             },
+            "custom_rules": {
+                "final": {
+                    "rules": ["PROCESS-NAME,MuMuNxDevice.exe,Game"],
+                }
+            },
             "diy_groups": [
                 {
                     "name": "Game",
@@ -54,6 +59,8 @@ class TestGameRouting(unittest.TestCase):
                         "⚡ 自动择优", "🇭🇰 香港节点", "🇯🇵 日本节点", "🇸🇬 新加坡节点",
                         "🇹🇼 台湾节点", "🇺🇸 美国节点", "🔀 中转节点", "🛟 Fallback", "DIRECT",
                     ],
+                    "include-all": True,
+                    "rules": ["DST-PORT,3333"],
                     "remote_rulesets": [GAME_RULES_URL],
                 }
             ],
@@ -65,15 +72,27 @@ class TestGameRouting(unittest.TestCase):
         self.assertIn("Game", groups)
         self.assertEqual(groups["Game"]["proxies"][0], "⚡ 自动择优")
         self.assertEqual(groups["Game"]["proxies"][-1], "DIRECT")
+        self.assertTrue(groups["Game"]["include-all"])
         self.assertTrue(cfg["sniffer"]["enable"])
         self.assertTrue(cfg["sniffer"]["parse-pure-ip"])
+        self.assertEqual(cfg["mixed-port"], 7897)
 
         rule = "RULE-SET,claude-citadel-diy-Game-1,Game"
         self.assertIn(rule, cfg["rules"])
+        self.assertIn("DST-PORT,3333,Game", cfg["rules"])
+        self.assertGreater(cfg["rules"].index("DST-PORT,3333,Game"), cfg["rules"].index(rule))
         self.assertLess(
             cfg["rules"].index(rule),
             cfg["rules"].index("RULE-SET,claude-citadel-proxy-supplement,🇺🇸 海外出口"),
             "Game 规则必须先于通用海外补充规则，避免 onstove.com 再次落入海外出口",
+        )
+        final_rule = "PROCESS-NAME,MuMuNxDevice.exe,Game"
+        self.assertIn(final_rule, cfg["rules"])
+        self.assertGreater(cfg["rules"].index(final_rule), cfg["rules"].index("GEOIP,CN,DIRECT"))
+        self.assertLess(
+            cfg["rules"].index(final_rule),
+            next(i for i, r in enumerate(cfg["rules"]) if r.startswith("MATCH")),
+            "MuMu 进程兜底必须在国内直连与 GEOIP 之后、MATCH 之前",
         )
         provider = cfg["rule-providers"]["claude-citadel-diy-Game-1"]
         self.assertEqual(provider["url"], GAME_RULES_URL)
@@ -101,6 +120,19 @@ class TestGameRouting(unittest.TestCase):
         qx = build_ini_based_client(TEMPLATES_DIR / "qx.conf", self.profile, "qx")
         self.assertIn("static=Game,", qx)
         self.assertIn(GAME_RULES_URL, qx)
+
+    def test_game_list_contains_epic_seven_domains(self):
+        content = (ROOT / "rules" / "game.list").read_text(encoding="utf-8")
+        for domain in [
+            "playstove.com",
+            "onstove.vn",
+            "81plug.com",
+            "singular.net",
+            "d21zm6x6sd0z6.cloudfront.net",
+            "d2eq8hyjn4yxr6.cloudfront.net",
+            "d2psesh1x3i95y.cloudfront.net",
+        ]:
+            self.assertIn(domain, content)
 
 
 if __name__ == "__main__":

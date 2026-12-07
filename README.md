@@ -214,13 +214,26 @@ custom_rules:
 `rules/game.list` 是可扩展的游戏域名规则集；在私有 `profile.yaml` 的 `diy_groups` 中新增同名 `Game` 组即可让规则命中独立策略组，不影响其他流量。首批收录《第七史诗》国际服域名，后续游戏直接往 `rules/game.list` 追加域名或 IP 规则即可。
 
 ```yaml
+custom_rules:
+  final:
+    rules:
+      - "PROCESS-NAME,MuMuNxDevice.exe,Game"
+
 diy_groups:
   - name: "Game"
     type: select
-    proxies: ["⚡ 自动择优", "🇭🇰 香港节点", "🇯🇵 日本节点", "🇸🇬 新加坡节点", "🇹🇼 台湾节点", "🇺🇸 美国节点", "🔀 中转节点", "🛟 Fallback", "DIRECT"]
+    include-all: true
+    proxies: ["🐱 miaona", "❤️ liangxin", "💠 nvenix", "✈️ Amy", "⚡ miaona 自动择优", "⚡ liangxin 自动择优", "⚡ nvenix 自动择优", "⚡ Amy 自动择优", "🇭🇰 香港节点", "🇯🇵 日本节点", "🇸🇬 新加坡节点", "🇹🇼 台湾节点", "🇺🇸 美国节点", "🔀 中转节点", "⚡ 自动择优", "🛟 Fallback", "DIRECT"]
+    rules:
+      - "DST-PORT,3333"
     remote_rulesets:
       - "https://fastly.jsdelivr.net/gh/Weicoz/claude-citadel@main/rules/game.list"
 ```
+
+- `playstove.com`、`onstove.vn` 等 13 条实测域名覆盖《第七史诗》国际服登录、补丁与 CDN。
+- `DST-PORT,3333` 覆盖全球服 AWS Global Accelerator 无 SNI 的 3333 主网关端口。
+- `PROCESS-NAME,MuMuNxDevice.exe,Game` 放在 `GEOIP,CN` 之后、`MATCH` 之前，只兜底 MuMu 模拟器未被国内直连规则命中的海外游戏流量。
+- `include-all: true` 让 `Game` 组内可直接选择全部订阅节点，默认首选实测放行 3333 的 `🐱 miaona`，避免落入封禁 3333 的 `[Amy]`。
 
 Clash / Mihomo 还可在 `network.sniffer` 开启 `parse-pure-ip`，让模拟器的纯 IP HTTPS 流量还原 SNI 后命中域名规则。
 
