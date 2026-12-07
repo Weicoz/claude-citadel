@@ -850,6 +850,18 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             "use": [pid]
         })
 
+    # 非链路的普通静态中转节点（排除 dialer-proxy 链式节点与 🔗 隐藏节点），供 include_relay_nodes 复用
+    plain_relay_custom_names = []
+    for p in relay_custom:
+        if isinstance(p, dict) and "name" in p:
+            name = p["name"]
+            if (
+                not resolve_node_dialer_proxy(p, default_chain=False)
+                and not str(name).startswith(HIDDEN_NODE_PREFIX)
+                and name not in plain_relay_custom_names
+            ):
+                plain_relay_custom_names.append(name)
+
     # 从 diy_groups 提取自定义机场/测速组与专网分流组
     custom_auto_groups = []
     custom_select_groups = []
@@ -904,11 +916,33 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             custom_select_groups.append(grp_dict)
         else:
             # DIRECT 只作为兜底放在末尾：放首位会变成默认项，带规则的自定义组会静默走直连
-            proxies_list = [n for n in g_nodes if n != "DIRECT"] + ["DIRECT"] if g_nodes else ["DIRECT"]
+            base_nodes = [n for n in g_nodes if n != "DIRECT"]
+            include_relays = bool(g_def.get("include_relay_nodes"))
+            if include_relays:
+                relay_nodes = [n for n in plain_relay_custom_names if n not in base_nodes]
+                if base_nodes:
+                    proxies_list = base_nodes + ["DIRECT"] + relay_nodes
+                elif relay_nodes:
+                    proxies_list = relay_nodes + ["DIRECT"]
+                else:
+                    proxies_list = ["DIRECT"]
+            else:
+                proxies_list = base_nodes + ["DIRECT"] if base_nodes else ["DIRECT"]
             grp_dict["proxies"] = proxies_list
-            for key in ("use", "include-all", "include-all-proxies", "include-all-providers"):
-                if key in g_def:
-                    grp_dict[key] = g_def[key]
+
+            raw_use = g_def.get("use")
+            use_providers = [raw_use] if isinstance(raw_use, str) else list(raw_use or [])
+            if include_relays:
+                for pid in relay_provider_ids:
+                    if pid not in use_providers:
+                        use_providers.append(pid)
+            if use_providers:
+                grp_dict["use"] = use_providers
+
+            if not include_relays:
+                for key in ("include-all", "include-all-proxies", "include-all-providers"):
+                    if key in g_def:
+                        grp_dict[key] = g_def[key]
             custom_routing_groups.append(grp_dict)
 
     relay_proxies_summary = ["⚡ 自动择优", "🛟 Fallback"]
