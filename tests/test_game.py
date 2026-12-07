@@ -16,6 +16,9 @@ sys.path.insert(0, str(ROOT))
 from build import build_clash_stash, build_ini_based_client, validate_with_mihomo
 
 TEMPLATES_DIR = ROOT / "templates"
+GAME_GROUP_NAME = "🕹️ Game"
+GAME_PROBE_URL = "http://cp.cloudflare.com/generate_204"
+GAME_EXPECTED_STATUS = "204"
 GAME_RULES_URL = "https://fastly.jsdelivr.net/gh/Weicoz/claude-citadel@main/rules/game.list"
 
 GAME_SHORTCUT_PROXIES = [
@@ -33,6 +36,7 @@ GAME_SHORTCUT_PROXIES = [
     "🇹🇼 台湾节点",
     "🇺🇸 美国节点",
     "🔀 中转节点",
+    "🇺🇸 海外出口",
     "⚡ 自动择优",
     "🛟 Fallback",
     "DIRECT",
@@ -137,7 +141,7 @@ class TestGameRouting(unittest.TestCase):
             },
             "custom_rules": {
                 "final": {
-                    "rules": ["PROCESS-NAME,MuMuNxDevice.exe,Game"],
+                    "rules": [f"PROCESS-NAME,MuMuNxDevice.exe,{GAME_GROUP_NAME}"],
                 }
             },
             "diy_groups": [
@@ -166,8 +170,10 @@ class TestGameRouting(unittest.TestCase):
                     "filter": "(?i)Amy",
                 },
                 {
-                    "name": "Game",
+                    "name": GAME_GROUP_NAME,
                     "type": "select",
+                    "url": GAME_PROBE_URL,
+                    "expected-status": GAME_EXPECTED_STATUS,
                     "include_relay_nodes": True,
                     "proxies": list(GAME_SHORTCUT_PROXIES),
                     "rules": ["DST-PORT,3333"],
@@ -178,9 +184,17 @@ class TestGameRouting(unittest.TestCase):
 
     def _assert_clean_game_group(self, cfg, client_type):
         groups = {g["name"]: g for g in cfg["proxy-groups"]}
-        self.assertIn("Game", groups)
-        game = groups["Game"]
+        self.assertIn(GAME_GROUP_NAME, groups)
+        self.assertNotIn("Game", groups)
+        game = groups[GAME_GROUP_NAME]
         relay = groups["🔀 中转节点"]
+
+        # 显式配置的 select 组测速地址与状态码按需透传；未配置的其他 select 组不受影响
+        self.assertEqual(game.get("url"), GAME_PROBE_URL)
+        self.assertEqual(game.get("expected-status"), GAME_EXPECTED_STATUS)
+        for untouched in ("🕸️ 私有组网", "✈️ Amy"):
+            self.assertNotIn("url", groups[untouched])
+            self.assertNotIn("expected-status", groups[untouched])
 
         # 顶层 proxies 确实包含会被 include-all 污染的各类节点，证明测试覆盖有效
         top_names = [p["name"] for p in cfg["proxies"]]
@@ -200,11 +214,16 @@ class TestGameRouting(unittest.TestCase):
 
         proxies = game["proxies"]
         self.assertEqual(proxies[0], "🐱 miaona")
+        self.assertEqual(len(GAME_SHORTCUT_PROXIES), 18)
+        self.assertIn("🇺🇸 海外出口", proxies)
+        self.assertEqual(proxies.index("🇺🇸 海外出口"), proxies.index("🔀 中转节点") + 1)
+        self.assertEqual(proxies[len(GAME_SHORTCUT_PROXIES) - 1], "DIRECT")
         self.assertEqual(proxies[: len(GAME_SHORTCUT_PROXIES)], GAME_SHORTCUT_PROXIES)
         self.assertEqual(
             proxies[len(GAME_SHORTCUT_PROXIES) :],
             ["[Amy] 🇭🇰 香港 01", "[Amy] 🇯🇵 日本 01"],
         )
+        self.assertEqual(len(proxies), 20)
 
         # 严禁混入 🔗 隐藏节点、→ 链式落地节点、波特兰出口、EasyTier、以及带 dialer-proxy 的自定义中转节点
         self.assertEqual([n for n in proxies if n.startswith("🔗")], [])
@@ -214,10 +233,12 @@ class TestGameRouting(unittest.TestCase):
         self.assertNotIn("[Amy] 链式中转测试", proxies)
 
         self.assertEqual(cfg["mixed-port"], 7897)
-        rule = "RULE-SET,claude-citadel-diy-Game-1,Game"
+        rule = f"RULE-SET,claude-citadel-diy-Game-1,{GAME_GROUP_NAME}"
+        port_rule = f"DST-PORT,3333,{GAME_GROUP_NAME}"
         self.assertIn(rule, cfg["rules"])
-        self.assertIn("DST-PORT,3333,Game", cfg["rules"])
-        self.assertGreater(cfg["rules"].index("DST-PORT,3333,Game"), cfg["rules"].index(rule))
+        self.assertIn(port_rule, cfg["rules"])
+        self.assertFalse(any(r.endswith(",Game") for r in cfg["rules"]), "不得残留旧未带图标的 ,Game 规则目标")
+        self.assertGreater(cfg["rules"].index(port_rule), cfg["rules"].index(rule))
         self.assertLess(
             cfg["rules"].index(rule),
             cfg["rules"].index("RULE-SET,claude-citadel-proxy-supplement,🇺🇸 海外出口"),
@@ -227,7 +248,7 @@ class TestGameRouting(unittest.TestCase):
         self.assertEqual(provider["url"], GAME_RULES_URL)
         self.assertEqual(provider["behavior"], "classical")
 
-        final_rule = "PROCESS-NAME,MuMuNxDevice.exe,Game"
+        final_rule = f"PROCESS-NAME,MuMuNxDevice.exe,{GAME_GROUP_NAME}"
         if client_type == "clash":
             self.assertTrue(cfg["sniffer"]["enable"])
             self.assertTrue(cfg["sniffer"]["parse-pure-ip"])
@@ -263,16 +284,27 @@ class TestGameRouting(unittest.TestCase):
     @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_fetch_subscription_nodes)
     def test_include_relay_nodes_overrides_include_all_and_avoids_direct_first(self, _mock_fetch):
         profile = copy.deepcopy(self.profile)
-        game_def = next(g for g in profile["diy_groups"] if g["name"] == "Game")
+        game_def = next(g for g in profile["diy_groups"] if g["name"] == GAME_GROUP_NAME)
         game_def["include-all"] = True
         game_def["proxies"] = []
+        game_def.pop("url", None)
+        game_def.pop("expected-status", None)
+
+        amy_select = next(g for g in profile["diy_groups"] if g["name"] == "✈️ Amy")
+        amy_select["url"] = GAME_PROBE_URL
+        amy_select["expected-status"] = 204
 
         cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile, "clash")
         groups = {g["name"]: g for g in cfg["proxy-groups"]}
-        game = groups["Game"]
+        game = groups[GAME_GROUP_NAME]
         self.assertNotIn("include-all", game)
+        self.assertNotIn("url", game)
+        self.assertNotIn("expected-status", game)
         self.assertEqual(game["use"], ["nvenix_1", "liangxin_2", "miaona_3"])
         self.assertEqual(game["proxies"], ["[Amy] 🇭🇰 香港 01", "[Amy] 🇯🇵 日本 01", "DIRECT"])
+
+        self.assertEqual(groups["✈️ Amy"]["url"], GAME_PROBE_URL)
+        self.assertEqual(groups["✈️ Amy"]["expected-status"], "204")
 
     def test_ini_clients_game_group_and_ruleset(self):
         for client, template in (
@@ -282,11 +314,15 @@ class TestGameRouting(unittest.TestCase):
         ):
             with self.subTest(client=client):
                 out = build_ini_based_client(TEMPLATES_DIR / template, self.profile, client)
-                self.assertIn("Game = select,", out)
+                game_line = next(line for line in out.splitlines() if line.startswith(f"{GAME_GROUP_NAME} = select,"))
+                self.assertIn("🔀 中转节点, 🇺🇸 海外出口,", game_line)
+                self.assertIn(f"DST-PORT,3333,{GAME_GROUP_NAME}", out)
                 self.assertIn(GAME_RULES_URL, out)
 
         qx = build_ini_based_client(TEMPLATES_DIR / "qx.conf", self.profile, "qx")
-        self.assertIn("static=Game,", qx)
+        qx_game_line = next(line for line in qx.splitlines() if line.startswith(f"static={GAME_GROUP_NAME},"))
+        self.assertIn("🔀 中转节点, 🇺🇸 海外出口,", qx_game_line)
+        self.assertIn(f"dst-port, 3333, {GAME_GROUP_NAME}", qx)
         self.assertIn(GAME_RULES_URL, qx)
 
     def test_game_list_contains_epic_seven_domains(self):

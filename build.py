@@ -910,11 +910,19 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                 grp_dict["filter"] = g_def["filter"]
             custom_auto_groups.append(grp_dict)
         elif not has_rules:
+            if g_def.get("url"):
+                grp_dict["url"] = str(g_def["url"])
+            if g_def.get("expected-status") is not None and str(g_def["expected-status"]).strip():
+                grp_dict["expected-status"] = str(g_def["expected-status"]).strip()
             grp_dict["proxies"] = g_nodes if g_nodes else ["DIRECT"]
             if "filter" in g_def:
                 grp_dict["filter"] = g_def["filter"]
             custom_select_groups.append(grp_dict)
         else:
+            if g_def.get("url"):
+                grp_dict["url"] = str(g_def["url"])
+            if g_def.get("expected-status") is not None and str(g_def["expected-status"]).strip():
+                grp_dict["expected-status"] = str(g_def["expected-status"]).strip()
             # DIRECT 只作为兜底放在末尾：放首位会变成默认项，带规则的自定义组会静默走直连
             base_nodes = [n for n in g_nodes if n != "DIRECT"]
             include_relays = bool(g_def.get("include_relay_nodes"))
