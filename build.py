@@ -730,7 +730,13 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
         dns_cfg["fake-ip-filter"] = filters
     sniffer_cfg = net_cfg.get("sniffer")
     if isinstance(sniffer_cfg, dict) and sniffer_cfg and client_type in ("clash", "clash-mobile"):
-        config["sniffer"] = sniffer_cfg
+        sniffer_merged = dict(sniffer_cfg)
+        skip_domains = list(sniffer_merged.get("skip-domain") or [])
+        for domain in ("steamloopback.host", "localhost"):
+            if domain not in skip_domains:
+                skip_domains.append(domain)
+        sniffer_merged["skip-domain"] = skip_domains
+        config["sniffer"] = sniffer_merged
 
     use_relay_chain = claude_cfg.get("use_relay_chain", False)
     claude_custom = claude_cfg.get("custom_proxies", []) or []

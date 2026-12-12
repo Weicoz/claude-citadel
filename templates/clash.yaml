@@ -22,6 +22,9 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/15
   fake-ip-filter:
+  # 本地回环与 Steam WebHelper 本地回环直连
+  - steamloopback.host
+  - localhost
   # 公域内容与图片使用真实DNS，避免下载器拒绝fake-IP地址
   - +.qpic.cn
   - +.weixin.qq.com
@@ -247,6 +250,8 @@ rules:
   海外出口
 - RULE-SET,claude-citadel-claude,🇺🇸 海外出口
 - DOMAIN-SUFFIX,local,DIRECT
+- DOMAIN,steamloopback.host,DIRECT
+- DOMAIN,localhost,DIRECT
 - IP-CIDR,0.0.0.0/8,DIRECT,no-resolve
 - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
 - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve

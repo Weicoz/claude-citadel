@@ -742,6 +742,42 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertEqual(rp["behavior"], "domain")
         self.assertIn("RULE-SET,cn-domains,DIRECT", clash["rules"])
 
+    def test_steamloopback_and_localhost_direct_whitelist(self):
+        """steamloopback.host 与 localhost 必须同时进入 fake-ip-filter、sniffer.skip-domain 与顶部直连区且不重复。"""
+        profile = {
+            "network": {
+                "fake_ip_filter_extra": ["steamloopback.host", "localhost"],
+                "sniffer": {
+                    "enable": True,
+                    "force-dns-mapping": True,
+                    "parse-pure-ip": True,
+                    "override-destination": True,
+                    "skip-domain": ["+.push.apple.com", "localhost"],
+                },
+            }
+        }
+        for template, client in (
+            (self.clash_tpl, "clash"),
+            (self.clash_tpl, "clash-mobile"),
+            (self.stash_tpl, "stash"),
+        ):
+            cfg = build_clash_stash(template, profile, client)
+            filters = cfg["dns"]["fake-ip-filter"]
+            for domain in ("steamloopback.host", "localhost"):
+                self.assertEqual(filters.count(domain), 1, f"{client} fake-ip-filter 缺失或重复：{domain}")
+            rules = cfg["rules"]
+            local_idx = rules.index("DOMAIN-SUFFIX,local,DIRECT")
+            steam_idx = rules.index("RULE-SET,claude-citadel-steam,🎮 Steam")
+            for rule in ("DOMAIN,steamloopback.host,DIRECT", "DOMAIN,localhost,DIRECT"):
+                self.assertEqual(rules.count(rule), 1, f"{client} 规则缺失或重复：{rule}")
+                idx = rules.index(rule)
+                self.assertGreater(idx, local_idx)
+                self.assertLess(idx, steam_idx)
+            if client in ("clash", "clash-mobile"):
+                skip = cfg["sniffer"]["skip-domain"]
+                for domain in ("steamloopback.host", "localhost"):
+                    self.assertEqual(skip.count(domain), 1, f"{client} sniffer.skip-domain 缺失或重复：{domain}")
+
     def test_cross_client_hardening(self):
         """各端都必须具备等价的防泄漏加固项。"""
         clash = build_clash_stash(self.clash_tpl, {}, "clash")
