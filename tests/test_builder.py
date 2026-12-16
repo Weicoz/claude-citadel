@@ -178,6 +178,30 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                     if guard is not None:
                         self.assertLess(rules.index(rule), guard, domain)
 
+    def test_reddit_hosts_follow_overseas_exit(self):
+        """Reddit 全部域走 🇺🇸 海外出口，不能落进 gfw 规则集的 🌐 海外服务，也不得有其他去向。"""
+        domains = ("reddit.com", "redd.it", "redditstatic.com", "redditmedia.com",
+                   "redditmail.com", "redditstatus.com", "redditinc.com", "redditspace.com",
+                   "reddithelp.com")
+        for client in ("clash", "stash", "surge", "loon", "shadowrocket", "qx"):
+            with self.subTest(client=client):
+                if client in ("clash", "stash"):
+                    rules = build_clash_stash(TEMPLATES_DIR / f"{client}.yaml", {}, client)["rules"]
+                    guard = next(i for i, rule in enumerate(rules) if rule.startswith("RULE-SET,"))
+                else:
+                    output = build_ini_based_client(TEMPLATES_DIR / f"{client}.conf", {}, client)
+                    section = "[filter_local]" if client == "qx" else "[Rule]"
+                    rules = output.split(section, 1)[1].splitlines()
+                    guard = next((i for i, rule in enumerate(rules) if rule.startswith("RULE-SET,")), None)
+                if client == "qx":
+                    expected = [f"host-suffix, {d}, 🇺🇸 海外出口" for d in domains]
+                else:
+                    expected = [f"DOMAIN-SUFFIX,{d},🇺🇸 海外出口" for d in domains]
+                self.assertEqual([r for r in rules if "redd" in r.lower()], expected)
+                if guard is not None:
+                    for rule in expected:
+                        self.assertLess(rules.index(rule), guard, rule)
+
     def test_kazumi_sources_split_by_domestic_reachability(self):
         """Kazumi 源按国内直连可达性分流：可达走直连，仅代理可达走海外服务。"""
         direct = ("baimaodm.com", "girigirilove.com", "dmbus.cc", "xfdm.pro", "xifanacg.com",
