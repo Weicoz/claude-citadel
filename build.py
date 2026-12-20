@@ -680,21 +680,29 @@ def _fmt_gb_number(gb):
 
 
 def format_traffic_badge(traffic):
-    """生成最短流量后缀：优先 `(已用/剩余G)`，如 `(122/78G)`、`(100/0G)`。"""
+    """生成紧凑流量后缀：优先 `(已用/总流量/比例%)`，如 `(122/200G/61%)`、`(100/100G/100%)`。"""
     if not isinstance(traffic, dict):
         return ""
     used_gb = traffic.get("used_gb")
     rem_gb = traffic.get("remaining_gb")
+    total_gb = traffic.get("total_gb")
     expired = bool(traffic.get("expired"))
 
-    if used_gb is not None and rem_gb is not None:
-        if used_gb < 1024.0 and rem_gb < 1024.0:
-            badge = f"({_fmt_gb_number(used_gb)}/{_fmt_gb_number(rem_gb)}G)"
+    if total_gb is None and used_gb is not None and rem_gb is not None:
+        total_gb = float(used_gb) + float(rem_gb)
+
+    if used_gb is not None and total_gb is not None and float(total_gb) > 0:
+        used_val = max(0.0, float(used_gb))
+        total_val = float(total_gb)
+        pct = int(round((used_val / total_val) * 100.0))
+        if used_val < 1024.0 and total_val < 1024.0:
+            badge = f"({_fmt_gb_number(used_val)}/{_fmt_gb_number(total_val)}G/{pct}%)"
         else:
-            u_str = _fmt_gb_number(used_gb) + ("G" if used_gb < 1024.0 else "")
-            r_str = _fmt_gb_number(rem_gb) + ("G" if rem_gb < 1024.0 else "")
-            badge = f"({u_str}/{r_str})"
-        if expired and rem_gb > 0:
+            u_str = _fmt_gb_number(used_val) + ("G" if used_val < 1024.0 else "")
+            t_str = _fmt_gb_number(total_val) + ("G" if total_val < 1024.0 else "")
+            badge = f"({u_str}/{t_str}/{pct}%)"
+        has_remaining = (rem_gb > 0) if rem_gb is not None else (total_val > used_val)
+        if expired and has_remaining:
             badge = badge[:-1] + "过期)"
         return badge
 

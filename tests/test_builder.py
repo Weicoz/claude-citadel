@@ -1717,17 +1717,24 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertIn("DOMAIN-SUFFIX,ts.net,🕸️ Tailscale", ln)
 
     def test_traffic_userinfo_badge_and_hysteresis_sorting(self):
-        """解析 subscription-userinfo、生成最短 (已用/剩余G) 标签，且滞回防抖与耗尽沉底生效。"""
+        """解析 subscription-userinfo、生成 (已用/总流量/比例%) 标签，且滞回防抖与耗尽沉底生效。"""
         import build as build_module
 
         gib = 1024 ** 3
         hdr_nv = f"upload={int(16 * gib)}; download={int(105.6 * gib)}; total={int(200 * gib)}; expire=1999999999"
         hdr_mn = f"upload={int(5 * gib)}; download={int(95.1 * gib)}; total={int(100 * gib)}; expire=1999999999"
+        hdr_tb = f"upload=0; download={int(512 * gib)}; total={int(2048 * gib)}; expire=1999999999"
+        hdr_exp = f"upload=0; download={int(50 * gib)}; total={int(200 * gib)}; expire=1600000000"
         t_nv = build_module.parse_subscription_userinfo(hdr_nv, now=1700000000)
         t_mn = build_module.parse_subscription_userinfo(hdr_mn, now=1700000000)
+        t_tb = build_module.parse_subscription_userinfo(hdr_tb, now=1700000000)
+        t_exp = build_module.parse_subscription_userinfo(hdr_exp, now=1700000000)
 
-        self.assertEqual(build_module.format_traffic_badge(t_nv), "(122/78G)")
-        self.assertEqual(build_module.format_traffic_badge(t_mn), "(100/0G)")
+        self.assertEqual(build_module.format_traffic_badge(t_nv), "(122/200G/61%)")
+        self.assertEqual(build_module.format_traffic_badge(t_mn), "(100/100G/100%)")
+        self.assertEqual(build_module.format_traffic_badge(t_tb), "(512G/2T/25%)")
+        self.assertEqual(build_module.format_traffic_badge(t_exp), "(50/200G/25%过期)")
+        self.assertEqual(build_module.format_traffic_badge({"remaining_gb": 78.4, "expired": False}), "(剩78G)")
         self.assertTrue(t_mn["exhausted"])
         self.assertFalse(t_nv["exhausted"])
 
@@ -1832,13 +1839,13 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
             # miaona(80G) - nvenix(40G) = 40G >= 15G -> miaona 跃升至 nvenix 之前
             self.assertEqual(ctx["effective_order"], ["miaona", "nvenix", "amy"])
 
-            # 1. Clash 端：保留 provider，Fallback use 按 miaona -> nvenix 排序，组名带最短括号且 Game 引用自动同步
+            # 1. Clash 端：保留 provider，Fallback use 按 miaona -> nvenix 排序，组名带 (已用/总流量/比例%) 且 Game 引用自动同步
             clash = build_clash_stash(self.clash_tpl, profile, "clash", runtime_ctx=ctx)
             c_groups = {g["name"]: g for g in clash["proxy-groups"]}
-            self.assertIn("🐱 miaona (20/80G)", c_groups)
-            self.assertIn("💠 nvenix (160/40G)", c_groups)
+            self.assertIn("🐱 miaona (20/100G/20%)", c_groups)
+            self.assertIn("💠 nvenix (160/200G/80%)", c_groups)
             self.assertEqual(c_groups["🛟 Fallback"]["use"], ["miaona_1", "nvenix_2"])
-            self.assertEqual(c_groups["🕹️ Game"]["proxies"][:2], ["🐱 miaona (20/80G)", "💠 nvenix (160/40G)"])
+            self.assertEqual(c_groups["🕹️ Game"]["proxies"][:2], ["🐱 miaona (20/100G/20%)", "💠 nvenix (160/200G/80%)"])
 
             # 2. Stash 端：订阅节点直接内联到 proxies 并带 [机场名] 前缀，无公告假节点、无残留 proxy-providers
             stash = build_clash_stash(self.stash_tpl, profile, "stash", runtime_ctx=ctx)
@@ -1849,8 +1856,8 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
             self.assertEqual(stash["proxy-providers"], {})
             s_groups = {g["name"]: g for g in stash["proxy-groups"]}
             self.assertEqual(s_groups["🛟 Fallback"]["proxies"], ["[miaona] 🇯🇵 日本01", "[nvenix] 🇭🇰 香港01"])
-            self.assertEqual(s_groups["🐱 miaona (20/80G)"]["proxies"], ["[miaona] 🇯🇵 日本01"])
-            self.assertEqual(s_groups["💠 nvenix (160/40G)"]["proxies"], ["[nvenix] 🇭🇰 香港01"])
+            self.assertEqual(s_groups["🐱 miaona (20/100G/20%)"]["proxies"], ["[miaona] 🇯🇵 日本01"])
+            self.assertEqual(s_groups["💠 nvenix (160/200G/80%)"]["proxies"], ["[nvenix] 🇭🇰 香港01"])
             self.assertIn("[nvenix] 🇭🇰 香港01", s_groups["🇭🇰 香港节点"]["proxies"])
             self.assertIn("[miaona] 🇯🇵 日本01", s_groups["🇯🇵 日本节点"]["proxies"])
 
@@ -1861,10 +1868,10 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
             self.assertIn("[nvenix] 🇭🇰 香港01 = anytls,nv.example.com,15433,pw1,udp=true,sni=www.sony.com,skip-cert-verify=true", loon)
             self.assertNotIn("剩余流量", loon)
             self.assertNotIn("发工单", loon)
-            self.assertIn("🐱 miaona (20/80G) = select,[miaona] 🇯🇵 日本01", loon)
-            self.assertIn("💠 nvenix (160/40G) = select,[nvenix] 🇭🇰 香港01", loon)
+            self.assertIn("🐱 miaona (20/100G/20%) = select,[miaona] 🇯🇵 日本01", loon)
+            self.assertIn("💠 nvenix (160/200G/80%) = select,[nvenix] 🇭🇰 香港01", loon)
             self.assertIn("🛟 Fallback = fallback,[miaona] 🇯🇵 日本01,[nvenix] 🇭🇰 香港01,url=", loon)
-            self.assertIn("🕹️ Game = select, 🐱 miaona (20/80G), 💠 nvenix (160/40G), DIRECT", loon)
+            self.assertIn("🕹️ Game = select, 🐱 miaona (20/100G/20%), 💠 nvenix (160/200G/80%), DIRECT", loon)
 
     def test_cloudflare_api_exact_overseas_without_leaking_suffix(self):
         """仅精确匹配 api.cloudflare.com 走 🌐 海外服务且位于 cloudflare.com 后缀前；严禁放宽后缀或 Cloudflare IP 段直连。"""
