@@ -46,6 +46,63 @@ DEFAULT_STANDBY_INTERVAL = 300
 DEFAULT_EXCLUDE_TYPES = "direct|reject|compatible|pass"
 DEFAULT_SUB_USER_AGENT = "clash.meta"
 HIDDEN_NODE_PREFIX = "🔗 "
+BETTBOX_DESKTOP_PATCH_FILENAME = "bettbox-desktop-patch.json"
+# 与 Bettbox 源码 lib/models/clash_config.dart:defaultDesktopBypassPrivateRouteAddress 保持一致
+BETTBOX_DEFAULT_DESKTOP_BYPASS_PRIVATE_ROUTES = (
+    "127.0.0.0/8",
+    "::1/128",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "fd00::/8",
+    "fe80::/10",
+)
+
+
+def _dedup_cidrs(items):
+    """清理空白并按原顺序去重 CIDR 列表。"""
+    seen = set()
+    result = []
+    for item in items or []:
+        cidr = str(item or "").strip()
+        if cidr and cidr not in seen:
+            seen.add(cidr)
+            result.append(cidr)
+    return result
+
+
+def build_bettbox_desktop_patch(profile_data):
+    """从私有 profile.yaml 派生 PC 桌面端 Bettbox 声明式白名单补丁。
+
+    仅输出需要持久化到 Bettbox config.json 的安全白名单键，绝不含 token、secret、
+    订阅列表、网卡名、窗口位置或节点选中状态。
+    """
+    net_cfg = (profile_data or {}).get("network", {}) or {}
+    by_client = net_cfg.get("tun_exclude_address_by_client")
+    if isinstance(by_client, dict) and "clash" in by_client:
+        custom_excludes = _dedup_cidrs(by_client.get("clash"))
+    else:
+        custom_excludes = _dedup_cidrs(net_cfg.get("tun_exclude_address"))
+
+    bypass_list = _dedup_cidrs(list(BETTBOX_DEFAULT_DESKTOP_BYPASS_PRIVATE_ROUTES) + custom_excludes)
+    return {
+        "schemaVersion": 1,
+        "target": "bettbox-desktop",
+        "overrideDns": False,
+        "overrideSniffer": False,
+        "overrideExperimental": False,
+        "networkProps": {
+            "bypassPrivateRoute": True,
+            "bypassPrivateRouteAddress": bypass_list,
+        },
+        "patchClashConfig": {
+            "ipv6": False,
+            "tun": {
+                "endpoint-independent-nat": True,
+            },
+        },
+    }
 
 
 def build_subscription_prefix(name):
@@ -1448,16 +1505,6 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         and (bool(ctx.get("inline_subs")) or bool(claude_cfg.get("chain_all_relay_nodes")))
     )
     # 网络层覆盖：TUN 排除地址与 fake-ip 白名单由 profile 提供，避免把私有地址写进仓库
-    def _dedup_cidrs(items):
-        seen = set()
-        result = []
-        for item in items or []:
-            cidr = str(item or "").strip()
-            if cidr and cidr not in seen:
-                seen.add(cidr)
-                result.append(cidr)
-        return result
-
     net_cfg = profile_data.get("network", {}) or {}
     base_excludes = _dedup_cidrs(net_cfg.get("tun_exclude_address"))
     by_client = net_cfg.get("tun_exclude_address_by_client")
@@ -2884,7 +2931,8 @@ def main():
         "claude-citadel-surge.conf": OUTPUT_DIR / "claude-citadel-surge.conf",
         "claude-citadel-loon.conf": OUTPUT_DIR / "claude-citadel-loon.conf",
         "claude-citadel-shadowrocket.conf": OUTPUT_DIR / "claude-citadel-shadowrocket.conf",
-        "claude-citadel-qx.conf": OUTPUT_DIR / "claude-citadel-qx.conf"
+        "claude-citadel-qx.conf": OUTPUT_DIR / "claude-citadel-qx.conf",
+        BETTBOX_DESKTOP_PATCH_FILENAME: OUTPUT_DIR / BETTBOX_DESKTOP_PATCH_FILENAME,
     }
 
     for mirror_fname, mirror_yaml in (runtime_ctx.get("mirrored_files") or {}).items():
@@ -2914,6 +2962,14 @@ def main():
     output_files["claude-citadel-loon.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "loon.conf", profile_data, "loon", runtime_ctx=runtime_ctx), encoding="utf-8")
     output_files["claude-citadel-shadowrocket.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "shadowrocket.conf", profile_data, "shadowrocket", runtime_ctx=runtime_ctx), encoding="utf-8")
     output_files["claude-citadel-qx.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "qx.conf", profile_data, "qx", runtime_ctx=runtime_ctx), encoding="utf-8")
+
+    # 2.5 派生 PC 桌面端 Bettbox 客户端白名单补丁 JSON（仅落地 output/ 与 Secret Gist）
+    log("正在生成 PC 桌面端 Bettbox 客户端白名单补丁 JSON...")
+    bettbox_patch = build_bettbox_desktop_patch(profile_data)
+    output_files[BETTBOX_DESKTOP_PATCH_FILENAME].write_text(
+        json.dumps(bettbox_patch, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
 
     # 3. 离线内核校验
     if not args.skip_validation:

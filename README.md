@@ -437,6 +437,35 @@ Shadowrocket 的加固参数已写入 `shadowrocket.conf` 的 `[General]` 段（
 | **严格路由（Windows / Linux）** | `patchClashConfig.tun.strict-route` | 按需开启 | 桌面端 Windows / Linux 可在 UI 持久化；macOS 保持默认即可 |
 | **IPv6** | `patchClashConfig.ipv6` | **关闭（勿改）** | 与订阅模板保持一致，避免双栈泄露 |
 
+#### 2.5) 推荐：单一 `profile.yaml` 自动派生 3 份产物 + 跨 PC 幂等同步脚本
+为避免在多台 macOS / Windows 机器上逐台手工点 UI，本项目采用「**单一私有 `profile.yaml` → 3 份独立产物**」机制：
+
+| 产物文件（均落地 `output/` 与私有 Secret Gist） | 目标端 | 职责边界 |
+| :--- | :--- | :--- |
+| `claude-citadel-clash.yaml` | **PC 桌面端**（macOS / Windows） | 节点、策略组、规则（含桌面进程规则与固定中继 DIRECT）、DNS/Fake-IP、Sniffer、QUIC 参数；同时保留完整 `tun.route-exclude-address` 供非 Bettbox 客户端消费 |
+| `claude-citadel-clash-mobile.yaml` | **Android 移动端**（Android Bettbox） | 移动端专属节点（`EasyTier WG` / `Tailscale`）、自动剔除桌面进程规则并按 `mobile_tun_exclude_remove` 隔离虚拟网段 |
+| `bettbox-desktop-patch.json` | **仅限 PC 桌面端 Bettbox** | 自动从 `profile.yaml` 的 `network.tun_exclude_address` 合并 8 条默认私网 CIDRs 派生，仅含白名单安全键（`networkProps.bypassPrivateRoute*`、`endpoint-independent-nat: true`、`ipv6: false`、`overrideDns/Sniffer/Experimental: false`），**零包含** token/secret/订阅/网卡名/窗口状态 |
+
+使用仓内零依赖脚本 [`scripts/sync_bettbox_desktop.py`](scripts/sync_bettbox_desktop.py) 可在多台 PC 上一键幂等同步（停 Bettbox UI 与 `BettboxCore` → 自动备份 `config.json` → 仅覆写白名单键、完整保留各机本地 `profiles`/`selectedMap`/`interface-name`/`windowProps`/`secret` → 自动拉起并校验实时 `GET /configs`）：
+
+```bash
+# macOS（先 --dry-run 核对键级 diff，再去掉 --dry-run 正式执行）
+python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json --dry-run
+python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json
+
+# 或直接从你的私有 Secret Gist Raw URL 拉取（无需本地构建）
+python3 scripts/sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json"
+```
+
+```powershell
+# Windows (PowerShell)：先 --dry-run 核对，再正式执行
+python scripts\sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json" --dry-run
+python scripts\sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json"
+```
+
+> [!WARNING]
+> `bettbox-desktop-patch.json` 与 `scripts/sync_bettbox_desktop.py` **仅适用于 PC 桌面端（macOS / Windows）**。Android 端 Bettbox 只需在手机 App UI 独立配置一次（见下文第 3 节），**严禁**对 Android 端使用 PC 补丁或跨端恢复桌面备份。
+
 #### 3) Android 端 Bettbox 关键差异（切勿照搬桌面列表）
 > [!CAUTION]
 > 在 **Android 端**，`networkProps.bypassPrivateRouteAddress` 写入的是 `tun.routeAddress`（**包含路由白名单**，即非私网补集），而不是桌面端的 `route-exclude-address`。**绝对不要把桌面端排除地址直接填入 Android 端「绕过私有网络」列表**，否则会导致绝大多数公网流量无法进入 TUN。
