@@ -209,9 +209,6 @@ class TestGameRouting(unittest.TestCase):
         self.assertNotIn("include-all-proxies", game)
         self.assertNotIn("include-all-providers", game)
 
-        self.assertEqual(game["use"], ["nvenix_1", "liangxin_2", "miaona_3"])
-        self.assertEqual(game["use"], relay["use"])
-
         proxies = game["proxies"]
         self.assertEqual(proxies[0], "🐱 miaona")
         self.assertEqual(len(GAME_SHORTCUT_PROXIES), 18)
@@ -219,11 +216,24 @@ class TestGameRouting(unittest.TestCase):
         self.assertEqual(proxies.index("🇺🇸 海外出口"), proxies.index("🔀 中转节点") + 1)
         self.assertEqual(proxies[len(GAME_SHORTCUT_PROXIES) - 1], "DIRECT")
         self.assertEqual(proxies[: len(GAME_SHORTCUT_PROXIES)], GAME_SHORTCUT_PROXIES)
-        self.assertEqual(
-            proxies[len(GAME_SHORTCUT_PROXIES) :],
-            ["[Amy] 🇭🇰 香港 01", "[Amy] 🇯🇵 日本 01"],
-        )
-        self.assertEqual(len(proxies), 20)
+
+        if client_type == "stash":
+            # Stash 内联带 [机场名] 前缀的订阅节点（避免 Stash 忽略 additional-prefix 与过滤规则）
+            self.assertNotIn("use", game)
+            tail = proxies[len(GAME_SHORTCUT_PROXIES) :]
+            self.assertIn("[nvenix] 🇭🇰 nvenix 香港 01", tail)
+            self.assertIn("[liangxin] 🇯🇵 liangxin 日本 01", tail)
+            self.assertIn("[miaona] 🇭🇰 miaona 香港 01", tail)
+            self.assertIn("[Amy] 🇭🇰 香港 01", tail)
+            self.assertIn("[Amy] 🇯🇵 日本 01", tail)
+        else:
+            self.assertEqual(game["use"], ["nvenix_1", "liangxin_2", "miaona_3"])
+            self.assertEqual(game["use"], relay["use"])
+            self.assertEqual(
+                proxies[len(GAME_SHORTCUT_PROXIES) :],
+                ["[Amy] 🇭🇰 香港 01", "[Amy] 🇯🇵 日本 01"],
+            )
+            self.assertEqual(len(proxies), 20)
 
         # 严禁混入 🔗 隐藏节点、→ 链式落地节点、波特兰出口、EasyTier、以及带 dialer-proxy 的自定义中转节点
         self.assertEqual([n for n in proxies if n.startswith("🔗")], [])

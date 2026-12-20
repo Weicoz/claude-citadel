@@ -2,8 +2,8 @@ name: 自动构建与同步订阅
 
 on:
   schedule:
-    # 每天 UTC 02:00 (北京时间 10:00) 自动检查并更新节点
-    - cron: '0 2 * * *'
+    # 每 6 小时自动拉取订阅流量并按滞回阈值重排机场顺序，同步更新 Secret Gist
+    - cron: '0 */6 * * *'
   workflow_dispatch:
     inputs:
       dry_run:

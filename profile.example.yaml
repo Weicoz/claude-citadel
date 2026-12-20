@@ -81,6 +81,14 @@ relays:
   # exclude_from_auto: ["Amy"]
 
   # 形态 A：机场订阅列表 (支持 1 到 4 家或更多，按行添加即可)
+  # 可选高可用字段：
+  # - id: 固定 provider ID（配合 mirror_to_gist 时推荐显式填写，避免流量重排导致文件名漂移）
+  # - user_agent: 拉取订阅时携带的 User-Agent（默认 clash.meta）
+  # - fallback_domains: 候选域名列表；主 URL 域名优先，遇超时/非 200/含 ENC: 密文/proxies 为空自动顺次探活，保留原路径与查询参数
+  # - mirror_to_gist: true 时把过滤后的干净明文 Clash provider YAML 发布到同一个 Secret Gist，
+  #   并在 clash.yaml / clash-mobile.yaml 中改指向该 Gist 固定 raw URL；全部候选域名不可达时自动回退沿用上次已发布的 Gist 文件
+  # - gist_filename: 镜像到 Gist 的文件名（可选，默认 provider-<pid>.yaml）
+  # - keep_traffic_node: 是否在镜像 provider 中保留「剩余流量」信息节点（可选，默认 false）
   subscriptions:
     - name: "猫咪云"
       emoji: "🐱"
@@ -91,6 +99,17 @@ relays:
       emoji: "❤️"
       url: "https://sub.liangxin.com/api/v1/client/subscribe?token=example_token_2"
       user_agent: "ClashMeta"
+
+    # - name: "示例多域名机场"
+    #   emoji: "🚀"
+    #   id: "relay_demo_3"
+    #   url: "https://primary.example.com/client/subscribe?token=example_token_3&flag=meta"
+    #   user_agent: "clash.meta"
+    #   fallback_domains:
+    #     - "backup1.example.com"
+    #     - "backup2.example.org"
+    #   mirror_to_gist: true
+    #   gist_filename: "provider-relay_demo_3.yaml"
 
   # 形态 B：通用手动节点 (非订阅的独立自建 VPS，如自建香港/日本直连节点)
   custom_proxies:

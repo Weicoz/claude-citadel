@@ -4,6 +4,11 @@ mode: rule
 find-process-mode: strict
 log-level: warning
 ipv6: false
+unified-delay: true
+tcp-concurrent: true
+keep-alive-interval: 30
+experimental:
+  quic-go-disable-ecn: true
 tun:
   enable: true
   stack: mixed
@@ -132,6 +137,7 @@ proxy-groups:
   - DIRECT
   - 🔀 中转节点
   - ⚡ 自动择优
+  - 🇺🇸 海外出口
   - 🇭🇰 香港节点
   - 🇯🇵 日本节点
   - 🇺🇸 美国节点
@@ -208,6 +214,8 @@ rules:
 - DOMAIN-SUFFIX,pcloud.com,🌐 海外服务
 - DOMAIN-SUFFIX,paseo.sh,🌐 海外服务
 - DOMAIN-SUFFIX,onorca.dev,🌐 海外服务
+- DOMAIN-SUFFIX,tailscale.com,🌐 海外服务
+- DOMAIN-SUFFIX,tailscale.io,🌐 海外服务
 - DOMAIN-SUFFIX,obsidian.md,🌐 海外服务
 - DOMAIN-SUFFIX,npmjs.org,🌐 海外服务
 - DOMAIN-SUFFIX,ohmygame.ai,🌐 海外服务
@@ -230,6 +238,7 @@ rules:
 - DOMAIN-SUFFIX,icanhazip.com,🇺🇸 海外出口
 - DOMAIN-SUFFIX,myip.com,🇺🇸 海外出口
 - DOMAIN,cp.cloudflare.com,DIRECT
+- DOMAIN,api.cloudflare.com,🌐 海外服务
 - DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口
 - DOMAIN-SUFFIX,cloudflare-dns.com,🇺🇸 海外出口
 - DOMAIN-SUFFIX,cloudflarestatus.com,🇺🇸 海外出口

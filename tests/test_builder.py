@@ -373,7 +373,8 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         mesh = next(g for g in cfg_clash["proxy-groups"] if g["name"] == "🕸️ 组网访问")
         self.assertEqual(mesh["proxies"][0], "EasyTier SOCKS5", "组网组默认项不能是 DIRECT")
         self.assertEqual(mesh["proxies"][-1], "DIRECT")
-        self.assertIn("🍎 Apple = select, DIRECT, 🔀 中转节点, ⚡ 自动择优, 🇭🇰 香港节点, 🇯🇵 日本节点, 🇺🇸 美国节点, 🇸🇬 新加坡节点, 🇹🇼 台湾节点", surge_out)
+        self.assertIn("🇺🇸 海外出口", groups["🍎 Apple"]["proxies"])
+        self.assertIn("🍎 Apple = select, DIRECT, 🔀 中转节点, ⚡ 自动择优, 🇺🇸 海外出口, 🇭🇰 香港节点, 🇯🇵 日本节点, 🇺🇸 美国节点, 🇸🇬 新加坡节点, 🇹🇼 台湾节点", surge_out)
 
     def test_per_node_dialer_proxy_and_custom_hop(self):
         """测试节点级独立代理链开关，以及显式指定经过特定前置中转节点/策略组。"""
@@ -1057,10 +1058,15 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                 # 全局自动择优与 Fallback：排除 Amy 与 珍贵机场，保留 常规机场 与 未排除手动节点
                 for g_name in ("⚡ 自动择优", "🛟 Fallback"):
                     g = groups[g_name]
-                    self.assertEqual(g.get("use"), ["sub_1_1"] if "sub_1_1" in cfg["proxy-providers"] else [
-                        pid for pid in cfg["proxy-providers"] if pid.endswith("_1")
-                    ])
-                    self.assertEqual(g.get("proxies"), ["🇯🇵 自建日本直连"])
+                    if client == "stash":
+                        self.assertIsNone(g.get("use"))
+                        self.assertEqual(g.get("proxies"), ["[常规机场] 香港-01", "🇯🇵 自建日本直连"])
+                        self.assertNotIn("[珍贵机场] 日本-01", g.get("proxies") or [])
+                    else:
+                        self.assertEqual(g.get("use"), ["sub_1_1"] if "sub_1_1" in cfg["proxy-providers"] else [
+                            pid for pid in cfg["proxy-providers"] if pid.endswith("_1")
+                        ])
+                        self.assertEqual(g.get("proxies"), ["🇯🇵 自建日本直连"])
                     self.assertNotIn("[Amy] 🇭🇰 香港 01", g.get("proxies") or [])
 
                 # 出口链路自动择优与 Fallback：排除 Amy 与 珍贵机场链路，保留原出口与未排除链路
@@ -1601,7 +1607,8 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertIn("🔀 中转节点 = select,sub_a,sub_excluded,⚡ 自动择优,🛟 Fallback", loon)
         self.assertIn("⚡ 自动择优 = url-test,sub_a,url=", loon)
         self.assertIn("🛟 Fallback = fallback,sub_a,url=", loon)
-        self.assertNotIn("⚡ Amy 自动择优", loon)
+        self.assertIn("[Amy] 香港 01 = anytls,198.51.100.9,443,pw", loon)
+        self.assertIn("⚡ Amy 自动择优 = url-test, [Amy] 香港 01,", loon)
 
         sr = build_ini_based_client(self.shadowrocket_tpl, profile, "shadowrocket")
         self.assertIn('测试出口 SOCKS5 = socks5, 198.51.100.1, 1080, u_test, p_secret, chain="🔀 中转节点"', sr)
@@ -1618,6 +1625,531 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
 
         for junk in ("⚠️节点不通请发工单", "⚠️节点频繁故障请发工单", "📣 TG频道｜@example_channel"):
             self.assertIsNotNone(build_module._EXCLUDE_NAME_RE.search(junk), f"应过滤公告假节点: {junk}")
+
+    def test_tailscale_overseas_and_interactive_node(self):
+        """tailscale.com / tailscale.io 全端归入 🌐 海外服务；省略 auth-key 时交互式节点与 ts.net 规则正确输出。"""
+        for client in ("clash", "clash-mobile", "stash", "surge", "loon", "shadowrocket", "qx"):
+            with self.subTest(client=client):
+                if client in ("clash", "clash-mobile", "stash"):
+                    tpl = TEMPLATES_DIR / ("clash.yaml" if client == "clash-mobile" else f"{client}.yaml")
+                    rules = build_clash_stash(tpl, {}, client)["rules"]
+                else:
+                    output = build_ini_based_client(TEMPLATES_DIR / f"{client}.conf", {}, client)
+                    section = "[filter_local]" if client == "qx" else "[Rule]"
+                    rules = output.split(section, 1)[1].splitlines()
+                fallback_idx = next(
+                    i for i, line in enumerate(rules)
+                    if line.startswith(("MATCH,", "FINAL,", "final,"))
+                )
+                for domain in ("tailscale.com", "tailscale.io"):
+                    rule = (
+                        f"host-suffix, {domain}, 🌐 海外服务"
+                        if client == "qx"
+                        else f"DOMAIN-SUFFIX,{domain},🌐 海外服务"
+                    )
+                    self.assertEqual(rules.count(rule), 1, f"{client} 缺少或重复规则: {rule}")
+                    self.assertLess(rules.index(rule), fallback_idx, f"{client} 规则位于兜底规则之后")
+
+        profile = {
+            "diy_groups": [
+                {
+                    "name": "🕸️ Tailscale",
+                    "type": "select",
+                    "clients": ["clash-mobile", "stash", "loon"],
+                    "proxies": [
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "clash-mobile",
+                            "state-dir": "./tailscale",
+                            "accept-routes": True,
+                            "udp": True,
+                            "clients": ["clash-mobile"],
+                        },
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "stash-mobile",
+                            "benchmark-url": "http://100.64.144.134/",
+                            "benchmark-timeout": 5,
+                            "clients": ["stash"],
+                        },
+                        {
+                            "name": "Tailscale",
+                            "type": "tailscale",
+                            "hostname": "loon-mobile",
+                            "accept-routes": True,
+                            "magic-dns": True,
+                            "udp": True,
+                            "server-dns": "223.5.5.5,119.29.29.29",
+                            "clients": ["loon"],
+                        },
+                    ],
+                    "rules": [
+                        "DOMAIN-SUFFIX,ts.net",
+                        "IP-CIDR,100.64.0.0/10,no-resolve",
+                    ],
+                }
+            ]
+        }
+
+        cm = build_clash_stash(self.clash_tpl, profile, "clash-mobile")
+        cm_ts = next(p for p in cm["proxies"] if p["name"] == "Tailscale")
+        self.assertNotIn("auth-key", cm_ts)
+        self.assertIn("DOMAIN-SUFFIX,ts.net,🕸️ Tailscale", cm["rules"])
+        self.assertLess(
+            cm["rules"].index("IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve"),
+            cm["rules"].index("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"),
+        )
+
+        st = build_clash_stash(self.stash_tpl, profile, "stash")
+        st_ts = next(p for p in st["proxies"] if p["name"] == "Tailscale")
+        self.assertNotIn("auth-key", st_ts)
+        self.assertEqual(st_ts.get("benchmark-url"), "http://100.64.144.134/")
+        self.assertIn("DOMAIN-SUFFIX,ts.net,🕸️ Tailscale", st["rules"])
+
+        ln = build_ini_based_client(self.loon_tpl, profile, "loon")
+        self.assertIn(
+            'Tailscale = tailscale, server-dns="223.5.5.5,119.29.29.29", hostname=loon-mobile, accept-routes=true, magic-dns=true, udp=true',
+            ln,
+        )
+        self.assertNotIn("auth-key=", ln)
+        self.assertIn("DOMAIN-SUFFIX,ts.net,🕸️ Tailscale", ln)
+
+    def test_traffic_userinfo_badge_and_hysteresis_sorting(self):
+        """解析 subscription-userinfo、生成最短 (已用/剩余G) 标签，且滞回防抖与耗尽沉底生效。"""
+        import build as build_module
+
+        gib = 1024 ** 3
+        hdr_nv = f"upload={int(16 * gib)}; download={int(105.6 * gib)}; total={int(200 * gib)}; expire=1999999999"
+        hdr_mn = f"upload={int(5 * gib)}; download={int(95.1 * gib)}; total={int(100 * gib)}; expire=1999999999"
+        t_nv = build_module.parse_subscription_userinfo(hdr_nv, now=1700000000)
+        t_mn = build_module.parse_subscription_userinfo(hdr_mn, now=1700000000)
+
+        self.assertEqual(build_module.format_traffic_badge(t_nv), "(122/78G)")
+        self.assertEqual(build_module.format_traffic_badge(t_mn), "(100/0G)")
+        self.assertTrue(t_mn["exhausted"])
+        self.assertFalse(t_nv["exhausted"])
+
+        # 滞回防抖：差距 < 15G 不交换；差距 >= 15G 前移；前移后差距回落到 8G 不弹回
+        tmap_close = {
+            "a": {"remaining_gb": 50.0, "used_gb": 50.0, "exhausted": False, "expired": False},
+            "b": {"remaining_gb": 60.0, "used_gb": 40.0, "exhausted": False, "expired": False},
+        }
+        order1, subs1 = build_module.compute_traffic_balanced_order(
+            ["a", "b", "amy"], ["a", "b"], ["a", "b"], tmap_close, min_diff_gb=15, excluded={"amy"}
+        )
+        self.assertEqual(order1, ["a", "b", "amy"])
+        self.assertEqual(subs1, ["a", "b"])
+
+        tmap_promote = {
+            "a": {"remaining_gb": 44.0, "used_gb": 56.0, "exhausted": False, "expired": False},
+            "b": {"remaining_gb": 60.0, "used_gb": 40.0, "exhausted": False, "expired": False},
+        }
+        order2, subs2 = build_module.compute_traffic_balanced_order(
+            ["a", "b", "amy"], subs1, ["a", "b"], tmap_promote, min_diff_gb=15, excluded={"amy"}
+        )
+        self.assertEqual(order2, ["b", "a", "amy"])
+        self.assertEqual(subs2, ["b", "a"])
+
+        # b 消耗后剩 52G，a 仍 44G（差 8G < 15G），必须保持 ["b", "a"] 不弹回 ["a", "b"]
+        tmap_hold = {
+            "a": {"remaining_gb": 44.0, "used_gb": 56.0, "exhausted": False, "expired": False},
+            "b": {"remaining_gb": 52.0, "used_gb": 48.0, "exhausted": False, "expired": False},
+        }
+        order3, subs3 = build_module.compute_traffic_balanced_order(
+            ["a", "b", "amy"], subs2, ["a", "b"], tmap_hold, min_diff_gb=15, excluded={"amy"}
+        )
+        self.assertEqual(order3, ["b", "a", "amy"])
+        self.assertEqual(subs3, ["b", "a"])
+
+        # 三机场场景：已耗尽直接沉底，未耗尽按阈值提升（跳过中间项）
+        tmap_three = {
+            "a": {"remaining_gb": 0.0, "used_gb": 100.0, "exhausted": True, "expired": False},
+            "b": {"remaining_gb": 30.0, "used_gb": 70.0, "exhausted": False, "expired": False},
+            "c": {"remaining_gb": 50.0, "used_gb": 50.0, "exhausted": False, "expired": False},
+        }
+        order4, subs4 = build_module.compute_traffic_balanced_order(
+            ["a", "b", "c", "amy"], ["a", "b", "c"], ["a", "b", "c"], tmap_three, min_diff_gb=15, excluded={"amy"}
+        )
+        self.assertEqual(order4, ["c", "b", "a", "amy"])
+        self.assertEqual(subs4, ["c", "b", "a"])
+
+    def test_stash_and_loon_inline_prefixed_nodes_and_traffic_group_labels(self):
+        """Stash 与 Loon 内联订阅节点补齐 [机场名] 前缀、过滤公告假节点、按流量重排并同步改写引用组名。"""
+        from unittest import mock
+        import build as build_module
+
+        fake_subs = {
+            "https://sub.example.com/nv": [
+                {"name": "剩余流量：40 GB", "type": "anytls", "server": "1.1.1.1", "port": 443, "password": "p"},
+                {"name": "⚠️节点不通请发工单", "type": "anytls", "server": "1.1.1.1", "port": 443, "password": "p"},
+                {"name": "🇭🇰 香港01", "type": "anytls", "server": "nv.example.com", "port": 15433, "password": "pw1", "udp": True, "sni": "www.sony.com", "skip-cert-verify": True},
+            ],
+            "https://sub.example.com/mn": [
+                {"name": "🇯🇵 日本01", "type": "ss", "server": "mn.example.com", "port": 10931, "cipher": "aes-128-gcm", "password": "pw2", "udp": True},
+            ],
+        }
+        profile = {
+            "relays": {
+                "order": ["nvenix", "miaona", "Amy"],
+                "exclude_from_auto": ["Amy"],
+                "traffic_balance": {
+                    "enable": True,
+                    "min_diff_gb": 15,
+                    "show_traffic_in_group": True,
+                },
+                "subscriptions": [
+                    {
+                        "name": "nvenix",
+                        "emoji": "💠",
+                        "url": "https://sub.example.com/nv",
+                        "_traffic": {"used_gb": 160.0, "remaining_gb": 40.0, "total_gb": 200.0, "exhausted": False, "expired": False},
+                    },
+                    {
+                        "name": "miaona",
+                        "emoji": "🐱",
+                        "url": "https://sub.example.com/mn",
+                        "_traffic": {"used_gb": 20.0, "remaining_gb": 80.0, "total_gb": 100.0, "exhausted": False, "expired": False},
+                    },
+                ],
+                "custom_proxies": [
+                    {"name": "[Amy] 🇭🇰 香港 01", "type": "anytls", "server": "amy.example.com", "port": 20300, "password": "pw3", "udp": True, "sni": "cdn.example.com", "skip-cert-verify": True},
+                ],
+            },
+            "diy_groups": [
+                {
+                    "name": "🕹️ Game",
+                    "type": "select",
+                    "proxies": ["🐱 miaona", "💠 nvenix", "DIRECT"],
+                    "rules": ["DST-PORT,3333"],
+                },
+            ],
+        }
+
+        with mock.patch.object(build_module, "fetch_subscription_nodes", side_effect=lambda s, timeout=30: fake_subs.get(s["url"])):
+            ctx = build_module.prepare_runtime_context(profile, prev_order=["nvenix", "miaona"], fetch_subs=True, inline_subs=True)
+            # miaona(80G) - nvenix(40G) = 40G >= 15G -> miaona 跃升至 nvenix 之前
+            self.assertEqual(ctx["effective_order"], ["miaona", "nvenix", "amy"])
+
+            # 1. Clash 端：保留 provider，Fallback use 按 miaona -> nvenix 排序，组名带最短括号且 Game 引用自动同步
+            clash = build_clash_stash(self.clash_tpl, profile, "clash", runtime_ctx=ctx)
+            c_groups = {g["name"]: g for g in clash["proxy-groups"]}
+            self.assertIn("🐱 miaona (20/80G)", c_groups)
+            self.assertIn("💠 nvenix (160/40G)", c_groups)
+            self.assertEqual(c_groups["🛟 Fallback"]["use"], ["miaona_1", "nvenix_2"])
+            self.assertEqual(c_groups["🕹️ Game"]["proxies"][:2], ["🐱 miaona (20/80G)", "💠 nvenix (160/40G)"])
+
+            # 2. Stash 端：订阅节点直接内联到 proxies 并带 [机场名] 前缀，无公告假节点、无残留 proxy-providers
+            stash = build_clash_stash(self.stash_tpl, profile, "stash", runtime_ctx=ctx)
+            s_proxy_names = [p["name"] for p in stash["proxies"]]
+            self.assertIn("[miaona] 🇯🇵 日本01", s_proxy_names)
+            self.assertIn("[nvenix] 🇭🇰 香港01", s_proxy_names)
+            self.assertFalse(any("剩余流量" in n or "工单" in n for n in s_proxy_names))
+            self.assertEqual(stash["proxy-providers"], {})
+            s_groups = {g["name"]: g for g in stash["proxy-groups"]}
+            self.assertEqual(s_groups["🛟 Fallback"]["proxies"], ["[miaona] 🇯🇵 日本01", "[nvenix] 🇭🇰 香港01"])
+            self.assertEqual(s_groups["🐱 miaona (20/80G)"]["proxies"], ["[miaona] 🇯🇵 日本01"])
+            self.assertEqual(s_groups["💠 nvenix (160/40G)"]["proxies"], ["[nvenix] 🇭🇰 香港01"])
+            self.assertIn("[nvenix] 🇭🇰 香港01", s_groups["🇭🇰 香港节点"]["proxies"])
+            self.assertIn("[miaona] 🇯🇵 日本01", s_groups["🇯🇵 日本节点"]["proxies"])
+
+            # 3. Loon 端：订阅节点内联到 [Proxy] 并带 [机场名] 前缀，生成分机场组与流量括号，Fallback 按 miaona -> nvenix
+            loon = build_ini_based_client(self.loon_tpl, profile, "loon", runtime_ctx=ctx)
+            self.assertNotIn("[Remote Proxy]", loon)
+            self.assertIn('[miaona] 🇯🇵 日本01 = Shadowsocks,mn.example.com,10931,aes-128-gcm,"pw2",udp=true', loon)
+            self.assertIn("[nvenix] 🇭🇰 香港01 = anytls,nv.example.com,15433,pw1,udp=true,sni=www.sony.com,skip-cert-verify=true", loon)
+            self.assertNotIn("剩余流量", loon)
+            self.assertNotIn("发工单", loon)
+            self.assertIn("🐱 miaona (20/80G) = select,[miaona] 🇯🇵 日本01", loon)
+            self.assertIn("💠 nvenix (160/40G) = select,[nvenix] 🇭🇰 香港01", loon)
+            self.assertIn("🛟 Fallback = fallback,[miaona] 🇯🇵 日本01,[nvenix] 🇭🇰 香港01,url=", loon)
+            self.assertIn("🕹️ Game = select, 🐱 miaona (20/80G), 💠 nvenix (160/40G), DIRECT", loon)
+
+    def test_cloudflare_api_exact_overseas_without_leaking_suffix(self):
+        """仅精确匹配 api.cloudflare.com 走 🌐 海外服务且位于 cloudflare.com 后缀前；严禁放宽后缀或 Cloudflare IP 段直连。"""
+        for client in ("clash", "clash-mobile", "stash", "surge", "loon", "shadowrocket", "qx"):
+            with self.subTest(client=client):
+                if client in ("clash", "clash-mobile", "stash"):
+                    tpl = TEMPLATES_DIR / ("clash.yaml" if client == "clash-mobile" else f"{client}.yaml")
+                    rules = build_clash_stash(tpl, {}, client)["rules"]
+                else:
+                    output = build_ini_based_client(TEMPLATES_DIR / f"{client}.conf", {}, client)
+                    section = "[filter_local]" if client == "qx" else "[Rule]"
+                    rules = output.split(section, 1)[1].splitlines()
+
+                if client == "qx":
+                    api_rule = "host, api.cloudflare.com, 🌐 海外服务"
+                    cf_rule = "host-suffix, cloudflare.com, 🇺🇸 海外出口"
+                    forbidden = ("host, api.cloudflare.com, direct", "host-suffix, cloudflare.com, direct")
+                else:
+                    api_rule = "DOMAIN,api.cloudflare.com,🌐 海外服务"
+                    cf_rule = "DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口"
+                    forbidden = ("DOMAIN,api.cloudflare.com,DIRECT", "DOMAIN-SUFFIX,cloudflare.com,DIRECT")
+
+                self.assertEqual(rules.count(api_rule), 1, f"{client} 缺少或重复规则: {api_rule}")
+                self.assertEqual(rules.count(cf_rule), 1, f"{client} 缺少或重复规则: {cf_rule}")
+                self.assertLess(rules.index(api_rule), rules.index(cf_rule), f"{client} 精确规则必须排在后缀规则之前")
+                for bad in forbidden:
+                    self.assertNotIn(bad, rules, f"{client} 不应包含直连规则: {bad}")
+                for cidr in ("104.16.0.0/12", "172.64.0.0/13"):
+                    self.assertFalse(
+                        any(cidr in r for r in rules),
+                        f"{client} 严禁将 Cloudflare IP 段 {cidr} 写入直连规则",
+                    )
+
+    def test_subscription_fallback_domains_enc_rejection_and_query_preservation(self):
+        """fallback_domains 顺次探活：跳过超时、非 200、ENC 密文与空 proxies，保留查询参数与 clash.meta UA。"""
+        import urllib.error
+        from unittest import mock
+        import build as build_module
+
+        class _FakeResp:
+            def __init__(self, body, status=200, headers=None):
+                self._body = body.encode("utf-8") if isinstance(body, str) else body
+                self.status = status
+                self.headers = headers or {}
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_requests = []
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            ua = req.get_header("User-agent")
+            seen_requests.append((url, ua))
+            if "dead-timeout.example.com" in url:
+                raise TimeoutError("timed out")
+            if "http502.example.com" in url:
+                raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+            if "enc-body.example.com" in url:
+                return _FakeResp("ENC:abcdef1234567890", status=200)
+            if "empty-proxies.example.com" in url:
+                return _FakeResp("proxies: []\n", status=200)
+            if "good-mirror.example.com" in url:
+                good_yaml = yaml.safe_dump({
+                    "proxies": [
+                        {"name": "剩余流量：200 GB", "type": "ss", "server": "127.0.0.1", "port": 1, "cipher": "aes-128-gcm", "password": "x"},
+                        {"name": "🇭🇰 香港 Hysteria2 01", "type": "hysteria2", "server": "hk.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True},
+                        {"name": "🇯🇵 日本 AnyTLS 01", "type": "anytls", "server": "jp.demo.invalid", "port": 8443, "password": "p2", "sni": "demo.invalid", "udp": True},
+                    ]
+                }, allow_unicode=True, sort_keys=False)
+                return _FakeResp(
+                    good_yaml,
+                    status=200,
+                    headers={"subscription-userinfo": f"upload=0; download={50 * (1024 ** 3)}; total={250 * (1024 ** 3)}; expire=1893456000"},
+                )
+            raise AssertionError(f"意外访问 URL: {url}")
+
+        sub = {
+            "name": "demo_multi",
+            "url": "https://dead-timeout.example.com/cdn/aliyun/client/subscribe?token=demo_tok&flag=meta",
+            "user_agent": "clash.meta",
+            "fallback_domains": [
+                "http502.example.com",
+                "enc-body.example.com",
+                "empty-proxies.example.com",
+                "good-mirror.example.com",
+            ],
+        }
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+                 mock.patch("time.sleep", return_value=None):
+                nodes = build_module.fetch_subscription_nodes(sub, timeout=10)
+                traffic = build_module.get_subscription_traffic(sub)
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+        self.assertIsNotNone(nodes)
+        self.assertEqual(len(nodes), 3)
+        self.assertIsNotNone(traffic)
+        self.assertAlmostEqual(traffic["remaining_gb"], 200.0, places=1)
+
+        # 验证所有候选请求均完整保留路径、query 参数与 User-Agent
+        good_reqs = [(u, ua) for u, ua in seen_requests if "good-mirror.example.com" in u]
+        self.assertEqual(len(good_reqs), 1)
+        self.assertEqual(
+            good_reqs[0][0],
+            "https://good-mirror.example.com/cdn/aliyun/client/subscribe?token=demo_tok&flag=meta",
+        )
+        self.assertEqual(good_reqs[0][1], "clash.meta")
+        # ENC 密文与空 proxies 域名不得重复重试
+        self.assertEqual(sum(1 for u, _ in seen_requests if "enc-body.example.com" in u), 1)
+        self.assertEqual(sum(1 for u, _ in seen_requests if "empty-proxies.example.com" in u), 1)
+
+    def test_mirror_to_gist_publishes_clean_provider_and_rewrites_clash_urls(self):
+        """mirror_to_gist 生成干净明文 provider YAML，并动态把 clash / clash-mobile 的 provider URL 指向 Secret Gist raw URL。"""
+        import build as build_module
+        raw_nodes = [
+            {"name": "剩余流量：240 GB", "type": "ss", "server": "127.0.0.1", "port": 1, "cipher": "aes-128-gcm", "password": "x"},
+            {"name": "套餐到期：2027-12-20", "type": "ss", "server": "127.0.0.1", "port": 1, "cipher": "aes-128-gcm", "password": "x"},
+            {"name": "官网：demo.invalid", "type": "ss", "server": "127.0.0.1", "port": 1, "cipher": "aes-128-gcm", "password": "x"},
+            {"name": "🇭🇰 香港 Hysteria2 01", "type": "hysteria2", "server": "hk.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True},
+            {"name": "🇯🇵 日本 AnyTLS 01", "type": "anytls", "server": "jp.demo.invalid", "port": 8443, "password": "p2", "sni": "demo.invalid", "udp": True},
+        ]
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "chain_all_relay_nodes": True,
+                "custom_proxies": [
+                    {"name": "🇺🇸 专属出口", "type": "socks5", "server": "198.51.100.10", "port": 1080}
+                ],
+            },
+            "relays": {
+                "subscriptions": [
+                    {
+                        "name": "vpn07",
+                        "emoji": "⚡",
+                        "id": "relay_vpn07_3",
+                        "url": "https://primary.demo.invalid/cdn/aliyun/client/subscribe?token=tok&flag=meta",
+                        "user_agent": "clash.meta",
+                        "mirror_to_gist": True,
+                    }
+                ]
+            },
+        }
+        cache_key = build_module._sub_cache_key(profile["relays"]["subscriptions"][0])
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        build_module._SUBSCRIPTION_NODE_CACHE[cache_key] = raw_nodes
+        try:
+            ctx = build_module.prepare_runtime_context(
+                profile,
+                fetch_subs=True,
+                inline_subs=True,
+                gist_id="abc123gist",
+                gist_meta={"owner": "DemoOwner", "files": {}},
+            )
+            self.assertIn("provider-relay_vpn07_3.yaml", ctx["mirrored_files"])
+            mirrored = yaml.safe_load(ctx["mirrored_files"]["provider-relay_vpn07_3.yaml"])
+            names = [p["name"] for p in mirrored["proxies"]]
+            self.assertEqual(names, ["🇭🇰 香港 Hysteria2 01", "🇯🇵 日本 AnyTLS 01"])
+
+            expected_raw_url = "https://gist.githubusercontent.com/DemoOwner/abc123gist/raw/provider-relay_vpn07_3.yaml"
+            for client in ("clash", "clash-mobile"):
+                cfg = build_clash_stash(self.clash_tpl, profile, client, runtime_ctx=ctx)
+                prov = cfg["proxy-providers"]["relay_vpn07_3"]
+                self.assertEqual(prov["url"], expected_raw_url)
+                self.assertNotIn("header", prov)
+                self.assertNotIn("headers", prov)
+                # 离线 mihomo -t 全量校验（含 hysteria2 / anytls 链式组合）
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                    yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                    tmp_path = Path(tmp.name)
+                try:
+                    self.assertTrue(validate_with_mihomo(tmp_path), f"{client} mihomo -t 校验失败")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+    def test_mirror_to_gist_circuit_breaker_reuses_previous_gist_provider_when_all_domains_fail(self):
+        """全部候选域名不可达时，自动回退沿用 Secret Gist 上次已发布的 provider 文件，绝不清空节点或崩溃。"""
+        from unittest import mock
+        import build as build_module
+        cached_provider_yaml = yaml.safe_dump({
+            "proxies": [
+                {"name": "🇸🇬 新加坡 Hysteria2 01", "type": "hysteria2", "server": "sg.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True},
+                {"name": "🇺🇸 美国 AnyTLS 01", "type": "anytls", "server": "us.demo.invalid", "port": 8443, "password": "p2", "sni": "demo.invalid", "udp": True},
+            ]
+        }, allow_unicode=True, sort_keys=False)
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "chain_all_relay_nodes": True,
+                "custom_proxies": [
+                    {"name": "🇺🇸 专属出口", "type": "socks5", "server": "198.51.100.10", "port": 1080}
+                ],
+            },
+            "relays": {
+                "subscriptions": [
+                    {
+                        "name": "vpn07",
+                        "emoji": "⚡",
+                        "id": "relay_vpn07_3",
+                        "url": "https://dead1.demo.invalid/sub?token=tok&flag=meta",
+                        "fallback_domains": ["dead2.demo.invalid"],
+                        "mirror_to_gist": True,
+                    }
+                ]
+            },
+        }
+        gist_meta = {
+            "owner": "DemoOwner",
+            "files": {
+                "provider-relay_vpn07_3.yaml": {
+                    "truncated": False,
+                    "content": cached_provider_yaml,
+                }
+            },
+        }
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("all dead")), \
+                 mock.patch("time.sleep", return_value=None):
+                ctx = build_module.prepare_runtime_context(
+                    profile,
+                    fetch_subs=True,
+                    inline_subs=True,
+                    gist_id="abc123gist",
+                    gist_meta=gist_meta,
+                )
+                # 不应上传空文件覆盖 Gist；必须记录 reused 并保持 raw URL 指向 Gist
+                self.assertEqual(ctx["mirrored_files"], {})
+                self.assertEqual(ctx["mirrored_reused"].get("relay_vpn07_3"), "provider-relay_vpn07_3.yaml")
+                expected_url = "https://gist.githubusercontent.com/DemoOwner/abc123gist/raw/provider-relay_vpn07_3.yaml"
+                self.assertEqual(ctx["mirrored_provider_urls"].get("relay_vpn07_3"), expected_url)
+
+                # Clash / Stash / Loon 均能无损继承回退节点
+                clash = build_clash_stash(self.clash_tpl, profile, "clash", runtime_ctx=ctx)
+                self.assertEqual(clash["proxy-providers"]["relay_vpn07_3"]["url"], expected_url)
+                hidden_names = [p["name"] for p in clash["proxies"] if p["name"].startswith("🔗 ")]
+                self.assertIn("🔗 [vpn07] 🇸🇬 新加坡 Hysteria2 01", hidden_names)
+
+                stash = build_clash_stash(self.stash_tpl, profile, "stash", runtime_ctx=ctx)
+                self.assertIn("[vpn07] 🇸🇬 新加坡 Hysteria2 01", [p["name"] for p in stash["proxies"]])
+
+                loon = build_ini_based_client(self.loon_tpl, profile, "loon", runtime_ctx=ctx)
+                self.assertIn("[vpn07] 🇸🇬 新加坡 Hysteria2 01 = Hysteria2,", loon)
+                self.assertIn("[vpn07] 🇺🇸 美国 AnyTLS 01 = anytls,", loon)
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+    def test_clash_and_mobile_align_official_quic_performance_params(self):
+        """clash 与 clash-mobile 必须显式包含 QUIC/Hysteria2 速率与防 ECN 断流内核参数，且通过 mihomo -t。"""
+        for client in ("clash", "clash-mobile"):
+            with self.subTest(client=client):
+                cfg = build_clash_stash(self.clash_tpl, {}, client)
+                self.assertIs(cfg.get("unified-delay"), True)
+                self.assertIs(cfg.get("tcp-concurrent"), True)
+                self.assertEqual(cfg.get("keep-alive-interval"), 30)
+                self.assertIs((cfg.get("experimental") or {}).get("quic-go-disable-ecn"), True)
+                self.assertEqual((cfg.get("tun") or {}).get("stack"), "mixed")
+                self.assertIs(cfg.get("ipv6"), False)
+                ps_ns = (cfg.get("dns") or {}).get("proxy-server-nameserver") or []
+                self.assertIn("https://223.5.5.5/dns-query", ps_ns)
+                self.assertIn("https://1.12.12.12/dns-query", ps_ns)
+
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                    yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                    tmp_path = Path(tmp.name)
+                try:
+                    self.assertTrue(validate_with_mihomo(tmp_path), f"{client} mihomo -t 校验失败")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

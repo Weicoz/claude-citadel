@@ -25,6 +25,8 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import yaml
 
@@ -61,32 +63,99 @@ def log(msg, level="INFO"):
     print(f"{prefix} {msg}")
 
 
-def load_profile(profile_path=None, gist_id=None, gh_token=None):
+def fetch_gist_metadata(gist_id, gh_token=None):
+    """通过 gh CLI 或 GitHub REST API 获取 Gist 元数据（owner 与 files）。"""
+    if not gist_id:
+        return {}
+    try:
+        res = subprocess.run(
+            ["gh", "api", f"/gists/{gist_id}"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            data = json.loads(res.stdout)
+            if isinstance(data, dict):
+                owner = (data.get("owner") or {}).get("login")
+                files = data.get("files") if isinstance(data.get("files"), dict) else {}
+                return {"owner": owner, "files": files}
+    except Exception:
+        pass
+
+    token = gh_token or os.environ.get("GH_TOKEN") or os.environ.get("GIST_PAT")
+    headers = {"User-Agent": "Claude-Citadel-Builder", "Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"token {token}"
+    try:
+        req = urllib.request.Request(f"https://api.github.com/gists/{gist_id}", headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                owner = (data.get("owner") or {}).get("login")
+                files = data.get("files") if isinstance(data.get("files"), dict) else {}
+                return {"owner": owner, "files": files}
+    except Exception as e:
+        log(f"获取 Gist 元数据失败: {type(e).__name__}", "WARN")
+    return {}
+
+
+def fetch_gist_file(gist_id, filename, gh_token=None, gist_meta=None):
+    """读取 Secret Gist 中指定文件内容；支持复用 gist_meta 与 truncated raw_url 回退。"""
+    if not gist_id or not filename:
+        return None
+    files = (gist_meta or {}).get("files") if isinstance(gist_meta, dict) else None
+    if isinstance(files, dict) and filename in files:
+        fobj = files[filename] or {}
+        if not fobj.get("truncated") and isinstance(fobj.get("content"), str):
+            return fobj["content"]
+        raw_url = fobj.get("raw_url")
+        if raw_url:
+            try:
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "Claude-Citadel-Builder"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return resp.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+
+    try:
+        res = subprocess.run(
+            ["gh", "gist", "view", gist_id, "-f", filename],
+            capture_output=True, text=True, timeout=20,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout
+    except Exception:
+        pass
+
+    meta = fetch_gist_metadata(gist_id, gh_token=gh_token)
+    fobj = (meta.get("files") or {}).get(filename)
+    if isinstance(fobj, dict):
+        if not fobj.get("truncated") and isinstance(fobj.get("content"), str):
+            return fobj["content"]
+        raw_url = fobj.get("raw_url")
+        if raw_url:
+            try:
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "Claude-Citadel-Builder"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    return resp.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+    return None
+
+
+def build_gist_raw_url(gist_owner, gist_id, filename):
+    """拼装 Secret Gist 固定 raw URL（不包含 commit sha，客户端自动拉取最新版本）。"""
+    return f"https://gist.githubusercontent.com/{gist_owner}/{gist_id}/raw/{filename}"
+
+
+def load_profile(profile_path=None, gist_id=None, gh_token=None, gist_meta=None):
     """加载配置源：优先从 Gist 读取，否则读取本地 profile.yaml。"""
     raw_content = None
 
     if gist_id:
         log(f"正在从 GitHub Gist ({gist_id}) 获取 profile.yaml ...")
-        res = subprocess.run(["gh", "gist", "view", gist_id, "-f", "profile.yaml"],
-                             capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout.strip():
-            raw_content = res.stdout
-        else:
-            token = gh_token or os.environ.get("GH_TOKEN") or os.environ.get("GIST_PAT")
-            headers = {"User-Agent": "Claude-Citadel-Builder"}
-            if token:
-                headers["Authorization"] = f"token {token}"
-            url = f"https://api.github.com/gists/{gist_id}"
-            req = urllib.request.Request(url, headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    gist_data = json.loads(resp.read().decode("utf-8"))
-                    files = gist_data.get("files", {})
-                    target_file = files.get("profile.yaml") or files.get("profile.yml")
-                    if target_file and "content" in target_file:
-                        raw_content = target_file["content"]
-            except Exception as e:
-                log(f"API 获取 Gist 失败: {e}", "ERROR")
+        raw_content = fetch_gist_file(gist_id, "profile.yaml", gh_token=gh_token, gist_meta=gist_meta)
+        if not raw_content:
+            raw_content = fetch_gist_file(gist_id, "profile.yml", gh_token=gh_token, gist_meta=gist_meta)
 
         if not raw_content:
             log(f"未能从 Gist ({gist_id}) 提取到有效 profile.yaml 内容！", "ERROR")
@@ -436,51 +505,689 @@ def apply_custom_rules_clash(config, custom_rules, diy_groups=None, client_type=
 # dialer-proxy 只在配置解析阶段按名字查静态节点，proxy-providers 注入的节点此时还不存在，
 # 所以订阅节点必须内联成隐藏静态节点（🔗 前缀），否则 mihomo 会报 dialer-proxy not found。
 _SUBSCRIPTION_NODE_CACHE = {}
+_SUBSCRIPTION_TRAFFIC_CACHE = {}
 # 订阅拉取重试次数与首次退避秒数（按次数线性递增）
 SUB_FETCH_ATTEMPTS = 4
 SUB_FETCH_BACKOFF = 1.5
 _EXCLUDE_PROXY_TYPES = set(DEFAULT_EXCLUDE_TYPES.split("|"))
 _EXCLUDE_NAME_RE = re.compile(DEFAULT_EXCLUDE_FILTER)
+_REMAINING_TRAFFIC_RE = re.compile(
+    r"剩余流量\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(TiB|GiB|MiB|TB|GB|MB|T|G|M)\b",
+    re.IGNORECASE,
+)
+TRAFFIC_STATE_FILENAME = "claude-citadel-state.json"
+LOCAL_TRAFFIC_STATE_PATH = Path.home() / ".config" / "claude-citadel" / "traffic-order-state.json"
+DEFAULT_TRAFFIC_MIN_DIFF_GB = 15.0
+BYTES_PER_GIB = 1024 ** 3
+
+
+def parse_subscription_userinfo(header_value, now=None):
+    """解析机场 HTTP 响应头 subscription-userinfo 为统一流量字典。"""
+    if not header_value:
+        return None
+    kv = {}
+    for part in str(header_value).split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if not k or not v:
+            continue
+        try:
+            kv[k] = int(float(v))
+        except ValueError:
+            continue
+    if "total" not in kv and "upload" not in kv and "download" not in kv:
+        return None
+
+    upload = max(0, kv.get("upload", 0))
+    download = max(0, kv.get("download", 0))
+    total = max(0, kv.get("total", 0))
+    used = upload + download
+    expire = kv.get("expire")
+    now_ts = int(time.time()) if now is None else int(now)
+    expired = bool(expire is not None and expire > 0 and expire <= now_ts)
+
+    if total > 0:
+        remaining = max(0, total - used)
+        remaining_gb = remaining / BYTES_PER_GIB
+        total_gb = total / BYTES_PER_GIB
+        exhausted = (total - used) <= 0
+    else:
+        remaining = None
+        remaining_gb = None
+        total_gb = None
+        exhausted = False
+
+    return {
+        "upload": upload,
+        "download": download,
+        "used": used,
+        "total": total,
+        "remaining": remaining,
+        "used_gb": used / BYTES_PER_GIB,
+        "remaining_gb": remaining_gb,
+        "total_gb": total_gb,
+        "expire": expire,
+        "expired": expired,
+        "exhausted": exhausted,
+        "source": "header",
+    }
+
+
+def parse_traffic_from_nodes(proxies):
+    """无 subscription-userinfo 头时，尝试从信息节点（如 剩余流量：78.4 GB）提取剩余流量。"""
+    if not isinstance(proxies, list):
+        return None
+    for node in proxies:
+        if not isinstance(node, dict):
+            continue
+        name = str(node.get("name") or "")
+        m = _REMAINING_TRAFFIC_RE.search(name)
+        if not m:
+            continue
+        val = float(m.group(1))
+        unit = m.group(2).upper()
+        if unit.startswith("T"):
+            rem_gb = val * 1024.0
+        elif unit.startswith("M"):
+            rem_gb = val / 1024.0
+        else:
+            rem_gb = val
+        return {
+            "upload": None,
+            "download": None,
+            "used": None,
+            "total": None,
+            "remaining": int(rem_gb * BYTES_PER_GIB),
+            "used_gb": None,
+            "remaining_gb": rem_gb,
+            "total_gb": None,
+            "expire": None,
+            "expired": False,
+            "exhausted": rem_gb <= 0,
+            "source": "node",
+        }
+    return None
+
+
+def _fmt_gb_number(gb):
+    val = max(0.0, float(gb))
+    if val >= 1024.0:
+        text = f"{val / 1024.0:.1f}"
+        if text.endswith(".0"):
+            text = text[:-2]
+        return f"{text}T"
+    return str(int(round(val)))
+
+
+def format_traffic_badge(traffic):
+    """生成最短流量后缀：优先 `(已用/剩余G)`，如 `(122/78G)`、`(100/0G)`。"""
+    if not isinstance(traffic, dict):
+        return ""
+    used_gb = traffic.get("used_gb")
+    rem_gb = traffic.get("remaining_gb")
+    expired = bool(traffic.get("expired"))
+
+    if used_gb is not None and rem_gb is not None:
+        if used_gb < 1024.0 and rem_gb < 1024.0:
+            badge = f"({_fmt_gb_number(used_gb)}/{_fmt_gb_number(rem_gb)}G)"
+        else:
+            u_str = _fmt_gb_number(used_gb) + ("G" if used_gb < 1024.0 else "")
+            r_str = _fmt_gb_number(rem_gb) + ("G" if rem_gb < 1024.0 else "")
+            badge = f"({u_str}/{r_str})"
+        if expired and rem_gb > 0:
+            badge = badge[:-1] + "过期)"
+        return badge
+
+    if rem_gb is not None:
+        r_str = _fmt_gb_number(rem_gb) + ("G" if rem_gb < 1024.0 else "")
+        return f"(剩{r_str}{'过期' if expired and rem_gb > 0 else ''})"
+    return ""
+
+
+def _sub_cache_key(sub):
+    """构造订阅内存缓存键（含 url、user_agent 与 fallback_domains）。"""
+    fallbacks = tuple(
+        str(d).strip().lower()
+        for d in (sub.get("fallback_domains") or [])
+        if str(d).strip()
+    )
+    return (sub.get("url"), sub.get("user_agent"), fallbacks)
+
+
+def _sanitize_fetch_error(exc):
+    """提炼安全错误摘要，避免公开日志泄露订阅 URL、token 或私有域名。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return f"HTTP {exc.code}"
+    return type(exc).__name__
+
+
+def build_subscription_candidate_urls(sub):
+    """按「主 URL 域名优先 + fallback_domains 顺次探活」构造候选订阅 URL 列表，保留原路径与查询参数。"""
+    url = str(sub.get("url") or "").strip()
+    if not url:
+        return []
+    parsed = urllib.parse.urlparse(url)
+    raw_fallbacks = sub.get("fallback_domains") or []
+    if not raw_fallbacks:
+        return [(parsed.netloc, url)]
+
+    candidates = []
+    seen = set()
+    if parsed.netloc:
+        seen.add(parsed.netloc.lower())
+        candidates.append((parsed.netloc, url))
+
+    scheme = parsed.scheme or "https"
+    for item in raw_fallbacks:
+        raw = str(item or "").strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            domain = urllib.parse.urlparse(raw).netloc.strip()
+        else:
+            domain = raw.split("/", 1)[0].strip()
+        if not domain or domain.lower() in seen:
+            continue
+        seen.add(domain.lower())
+        cand_url = urllib.parse.urlunparse((
+            scheme, domain, parsed.path, parsed.params, parsed.query, parsed.fragment
+        ))
+        candidates.append((domain, cand_url))
+    return candidates or [(parsed.netloc, url)]
+
+
+def filter_provider_nodes(raw_nodes, keep_traffic_node=False):
+    """过滤订阅信息/公告节点并去重，保留原始节点名（不加前缀），供 Gist provider 镜像使用。"""
+    if not isinstance(raw_nodes, list):
+        return []
+    result = []
+    seen = set()
+    for node in raw_nodes:
+        if not isinstance(node, dict) or not node.get("name"):
+            continue
+        raw_name = str(node["name"]).strip()
+        if not raw_name:
+            continue
+        if str(node.get("type", "")).lower() in _EXCLUDE_PROXY_TYPES:
+            continue
+        server = str(node.get("server", "")).strip().lower()
+        is_info = bool(_EXCLUDE_NAME_RE.search(raw_name)) or server in ("127.0.0.1", "0.0.0.0", "localhost")
+        if is_info:
+            if not (keep_traffic_node and _REMAINING_TRAFFIC_RE.search(raw_name)):
+                continue
+        if raw_name in seen:
+            continue
+        seen.add(raw_name)
+        node_copy = copy.deepcopy(node)
+        node_copy["name"] = raw_name
+        result.append(node_copy)
+    return result
+
+
+def resolve_subscription_pid(sub, idx):
+    """计算订阅的 provider ID（与 build_clash_stash 保持一致）。"""
+    return sub.get("id") or f"{sanitize_id(sub.get('name', f'sub_{idx}'))}_{idx}"
+
+
+def resolve_subscription_gist_filename(sub, pid):
+    """计算 mirror_to_gist 的目标文件名（默认 provider-<pid>.yaml）。"""
+    custom = str(sub.get("gist_filename") or "").strip()
+    return custom or f"provider-{pid}.yaml"
+
+
+def load_mirrored_provider_fallback(sub, gist_id, filename_candidates, gh_token=None, gist_meta=None):
+    """全部候选域名不可达时，从 Secret Gist 回读上次已发布的 provider YAML 作为熔断兜底。"""
+    if not gist_id:
+        return None, None
+    tried = set()
+    candidates = list(filename_candidates or [])
+    if isinstance(gist_meta, dict):
+        name_slug = sanitize_id(sub.get("name", "sub"))
+        prefix = f"provider-{name_slug}_"
+        for fname in (gist_meta.get("files") or {}):
+            if fname.startswith(prefix) and fname.endswith(".yaml") and fname not in candidates:
+                candidates.append(fname)
+
+    for fname in candidates:
+        if not fname or fname in tried:
+            continue
+        tried.add(fname)
+        raw = fetch_gist_file(gist_id, fname, gh_token=gh_token, gist_meta=gist_meta)
+        if not raw or "ENC:" in raw:
+            continue
+        try:
+            data = yaml.safe_load(raw)
+        except yaml.YAMLError:
+            continue
+        proxies = data.get("proxies") if isinstance(data, dict) else None
+        if isinstance(proxies, list) and len(proxies) > 0:
+            return fname, proxies
+    return None, None
 
 
 def fetch_subscription_nodes(sub, timeout=30):
-    """拉取订阅并返回 Clash 格式节点列表；非 Clash 格式或拉取失败返回 None。"""
+    """拉取订阅并返回 Clash 格式节点列表；支持 fallback_domains 顺次探活、ENC 密文拒绝与流量头缓存。"""
     url = sub.get("url")
     if not url:
         return None
-    cache_key = (url, sub.get("user_agent"))
+    cache_key = _sub_cache_key(sub)
     if cache_key in _SUBSCRIPTION_NODE_CACHE:
         return _SUBSCRIPTION_NODE_CACHE[cache_key]
 
     label = sub.get("name", "未命名订阅")
     headers = {"User-Agent": sub.get("user_agent") or DEFAULT_SUB_USER_AGENT}
-    data = None
-    last_err = None
-    # 机场前置的 Cloudflare / Caddy 偶发 TLS 断连，单次失败不代表订阅失效，重试后再判定
-    for attempt in range(1, SUB_FETCH_ATTEMPTS + 1):
+    candidates = build_subscription_candidate_urls(sub)
+    has_fallbacks = len(candidates) > 1
+    primary_timeout = min(timeout, int(sub.get("timeout", 15))) if has_fallbacks else timeout
+    fallback_timeout = min(timeout, int(sub.get("fallback_timeout", 10)))
+
+    last_err = "未知错误"
+    for cand_idx, (_domain, cand_url) in enumerate(candidates):
+        if has_fallbacks:
+            attempts = min(2, SUB_FETCH_ATTEMPTS) if cand_idx == 0 else 1
+            cand_timeout = primary_timeout if cand_idx == 0 else fallback_timeout
+        else:
+            attempts = SUB_FETCH_ATTEMPTS
+            cand_timeout = timeout
+
+        for attempt in range(1, attempts + 1):
+            try:
+                req = urllib.request.Request(cand_url, headers=headers)
+                with urllib.request.urlopen(req, timeout=cand_timeout) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None and hasattr(resp, "getcode"):
+                        status = resp.getcode()
+                    if status is not None and status != 200:
+                        last_err = f"HTTP {status}"
+                        break
+                    raw_bytes = resp.read()
+                    body_text = (
+                        raw_bytes.decode("utf-8", errors="ignore")
+                        if isinstance(raw_bytes, (bytes, bytearray))
+                        else str(raw_bytes)
+                    )
+                    if "ENC:" in body_text:
+                        last_err = "响应含 ENC: 密文"
+                        break
+                    try:
+                        data = yaml.safe_load(body_text)
+                    except yaml.YAMLError:
+                        last_err = "YAML 解析失败"
+                        break
+                    proxies = data.get("proxies") if isinstance(data, dict) else None
+                    if not isinstance(proxies, list) or len(proxies) == 0:
+                        last_err = "proxies 为空或非 Clash YAML"
+                        break
+
+                    resp_headers = getattr(resp, "headers", None)
+                    userinfo_header = resp_headers.get("subscription-userinfo") if resp_headers else None
+                    traffic = parse_subscription_userinfo(userinfo_header)
+                    if traffic is None:
+                        traffic = parse_traffic_from_nodes(proxies)
+                    _SUBSCRIPTION_TRAFFIC_CACHE[cache_key] = traffic
+                    _SUBSCRIPTION_NODE_CACHE[cache_key] = proxies
+                    if has_fallbacks and cand_idx > 0:
+                        log(f"订阅 {label} 主源不可用，已自动回退至候选源 #{cand_idx + 1}（{len(proxies)} 个节点）")
+                    return proxies
+            except urllib.error.HTTPError as e:
+                last_err = _sanitize_fetch_error(e)
+                if 400 <= e.code < 500:
+                    break
+                if attempt < attempts:
+                    log(f"订阅 {label} 候选源 #{cand_idx + 1} 第 {attempt} 次拉取失败（{last_err}），重试中...", "WARN")
+                    time.sleep(SUB_FETCH_BACKOFF * attempt)
+            except Exception as e:
+                last_err = _sanitize_fetch_error(e)
+                if attempt < attempts:
+                    log(f"订阅 {label} 候选源 #{cand_idx + 1} 第 {attempt} 次拉取失败（{last_err}），重试中...", "WARN")
+                    time.sleep(SUB_FETCH_BACKOFF * attempt)
+
+    log(f"订阅 {label} 全部 {len(candidates)} 个候选源拉取失败，跳过在线结果：{last_err}", "WARN")
+    _SUBSCRIPTION_NODE_CACHE[cache_key] = None
+    _SUBSCRIPTION_TRAFFIC_CACHE[cache_key] = None
+    return None
+
+
+def get_subscription_traffic(sub, fetch_if_missing=False):
+    """获取订阅的流量字典：支持测试注入 `_traffic`，否则读取缓存或按需拉取。"""
+    if not isinstance(sub, dict):
+        return None
+    injected = sub.get("_traffic")
+    if isinstance(injected, dict):
+        return injected
+    url = sub.get("url")
+    if not url:
+        return None
+    cache_key = _sub_cache_key(sub)
+    if cache_key not in _SUBSCRIPTION_TRAFFIC_CACHE and fetch_if_missing:
+        fetch_subscription_nodes(sub)
+    traffic = _SUBSCRIPTION_TRAFFIC_CACHE.get(cache_key)
+    if traffic is None and cache_key in _SUBSCRIPTION_NODE_CACHE:
+        traffic = parse_traffic_from_nodes(_SUBSCRIPTION_NODE_CACHE.get(cache_key))
+        if traffic is not None:
+            _SUBSCRIPTION_TRAFFIC_CACHE[cache_key] = traffic
+    return traffic
+
+
+def resolve_traffic_balance_options(relays_cfg):
+    """解析 relays.traffic_balance 配置。"""
+    raw = (relays_cfg or {}).get("traffic_balance")
+    cfg = raw if isinstance(raw, dict) else {}
+    enable = bool(cfg.get("enable", False))
+    try:
+        min_diff_gb = float(cfg.get("min_diff_gb", DEFAULT_TRAFFIC_MIN_DIFF_GB))
+    except (TypeError, ValueError):
+        min_diff_gb = DEFAULT_TRAFFIC_MIN_DIFF_GB
+    if min_diff_gb < 0:
+        min_diff_gb = 0.0
+    show_in_group = cfg.get("show_traffic_in_group")
+    if show_in_group is None:
+        show_in_group = enable
+    else:
+        show_in_group = bool(show_in_group)
+    return {
+        "enable": enable,
+        "min_diff_gb": min_diff_gb,
+        "show_traffic_in_group": show_in_group,
+    }
+
+
+def compute_traffic_balanced_order(base_order, prev_order, sub_names, traffic_map, min_diff_gb=DEFAULT_TRAFFIC_MIN_DIFF_GB, excluded=None):
+    """按剩余流量 + 滞回阈值计算动态机场顺序，并合并回完整 provider_order。
+
+    规则：
+    1. 仅对未命中 excluded 的订阅机场做流量重排；独立静态节点/被排除项保留原位。
+    2. 初始比较序列优先继承 prev_order（防止滞回弹回静态配置），缺失的新订阅按 base_order/原序补齐。
+    3. 已耗尽（剩余 <= 0）或已过期的订阅直接沉底；未知流量保持相对位置不动。
+    4. 活跃且已知流量的订阅：仅当后排比前排多出 >= min_diff_gb 时前移，差距小于阈值保持原序。
+    """
+    excluded_set = {str(x).strip().lower() for x in (excluded or set()) if str(x).strip()}
+    norm_base = [str(x).strip().lower() for x in (base_order or []) if str(x).strip()]
+    norm_prev = [str(x).strip().lower() for x in (prev_order or []) if str(x).strip()]
+
+    eligible = []
+    seen_el = set()
+    for s in sub_names or []:
+        k = str(s or "").strip().lower()
+        if k and k not in excluded_set and k not in seen_el:
+            eligible.append(k)
+            seen_el.add(k)
+
+    if len(eligible) <= 1:
+        return list(norm_base), list(eligible)
+
+    # 1. 构建滞回起始序：优先 prev_order，其次 base_order，最后原序
+    start_seq = []
+    for k in norm_prev:
+        if k in seen_el and k not in start_seq:
+            start_seq.append(k)
+    for k in norm_base:
+        if k in seen_el and k not in start_seq:
+            start_seq.append(k)
+    for k in eligible:
+        if k not in start_seq:
+            start_seq.append(k)
+
+    def _info(k):
+        return (traffic_map or {}).get(k)
+
+    def _is_dead(k):
+        t = _info(k)
+        if not isinstance(t, dict):
+            return False
+        return bool(t.get("exhausted") or t.get("expired"))
+
+    def _rem(k):
+        t = _info(k)
+        if not isinstance(t, dict):
+            return None
+        return t.get("remaining_gb")
+
+    non_dead = [k for k in start_seq if not _is_dead(k)]
+    dead = [k for k in start_seq if _is_dead(k)]
+
+    # 2. 对活跃且已知流量的订阅做多机场滞回提升（保持未知流量项原位不动）
+    known_slots = [idx for idx, k in enumerate(non_dead) if _rem(k) is not None]
+    active = [non_dead[idx] for idx in known_slots]
+
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(active)):
+            ri = _rem(active[i])
+            best_j = None
+            best_r = ri
+            for j in range(i + 1, len(active)):
+                rj = _rem(active[j])
+                if rj - ri >= min_diff_gb and rj > best_r:
+                    best_r = rj
+                    best_j = j
+            if best_j is not None:
+                promoted = active.pop(best_j)
+                active.insert(i, promoted)
+                changed = True
+                break
+
+    for slot, k in zip(known_slots, active):
+        non_dead[slot] = k
+
+    balanced_subs = non_dead + dead
+
+    # 3. 合并回完整 provider_order（保留非参与项如 amy 在原位）
+    balanced_set = set(balanced_subs)
+    merged = []
+    sub_iter = iter(balanced_subs)
+    for k in norm_base:
+        if k in balanced_set:
+            try:
+                merged.append(next(sub_iter))
+            except StopIteration:
+                pass
+        else:
+            merged.append(k)
+    for rest in sub_iter:
+        if rest not in merged:
+            merged.append(rest)
+    return merged, balanced_subs
+
+
+def load_traffic_state(gist_id=None, gh_token=None, local_path=LOCAL_TRAFFIC_STATE_PATH, gist_meta=None):
+    """读取上次生效的机场排序状态（优先 Gist，其次本地缓存）。"""
+    if gist_id:
+        raw = fetch_gist_file(gist_id, TRAFFIC_STATE_FILENAME, gh_token=gh_token, gist_meta=gist_meta)
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    path = Path(local_path) if local_path else None
+    if path and path.is_file():
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = yaml.safe_load(resp.read())
-            break
-        except Exception as e:
-            last_err = e
-            if attempt < SUB_FETCH_ATTEMPTS:
-                log(f"订阅 {label} 第 {attempt} 次拉取失败（{e}），{SUB_FETCH_BACKOFF:.1f}s 后重试...", "WARN")
-                time.sleep(SUB_FETCH_BACKOFF * attempt)
-    if data is None:
-        log(f"订阅 {label} 拉取失败，跳过其链路组合：{last_err}", "WARN")
-        _SUBSCRIPTION_NODE_CACHE[cache_key] = None
-        return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
 
-    proxies = data.get("proxies") if isinstance(data, dict) else None
-    if not isinstance(proxies, list):
-        log(f"订阅 {label} 不是 Clash 格式，跳过其链路组合。", "WARN")
-        _SUBSCRIPTION_NODE_CACHE[cache_key] = None
-        return None
 
-    _SUBSCRIPTION_NODE_CACHE[cache_key] = proxies
-    return proxies
+def save_traffic_state(state, path=LOCAL_TRAFFIC_STATE_PATH):
+    """保存机场排序状态到本地缓存（0o600）。"""
+    if not path:
+        return
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+
+
+def prepare_runtime_context(
+    profile_data,
+    prev_order=None,
+    fetch_subs=False,
+    inline_subs=False,
+    gist_id=None,
+    gist_owner=None,
+    gist_meta=None,
+):
+    """统一拉取订阅节点与流量信息，计算动态机场排序、分组流量标签与 Gist provider 镜像。"""
+    relays_cfg = (profile_data or {}).get("relays", {}) or {}
+    tb_opts = resolve_traffic_balance_options(relays_cfg)
+    base_order = resolve_provider_order(relays_cfg)
+    auto_exclude = resolve_auto_exclude(relays_cfg)
+    subs = [s for s in (relays_cfg.get("subscriptions") or []) if isinstance(s, dict) and s.get("url")]
+    has_mirror = any(bool(s.get("mirror_to_gist")) for s in subs)
+
+    if gist_id and has_mirror and not gist_owner:
+        if gist_meta is None:
+            gist_meta = fetch_gist_metadata(gist_id)
+        if isinstance(gist_meta, dict):
+            gist_owner = gist_meta.get("owner")
+
+    need_fetch = bool(
+        fetch_subs
+        or tb_opts["enable"]
+        or tb_opts["show_traffic_in_group"]
+        or inline_subs
+        or (has_mirror and (fetch_subs or gist_id))
+    )
+    traffic_map = {}
+    sub_names = []
+    fallback_reused = {}
+
+    for idx, s in enumerate(subs, 1):
+        name = str(s.get("name") or f"sub_{idx}")
+        key = name.strip().lower()
+        sub_names.append(key)
+        traffic = get_subscription_traffic(s, fetch_if_missing=need_fetch)
+        cache_key = _sub_cache_key(s)
+        raw_nodes = _SUBSCRIPTION_NODE_CACHE.get(cache_key)
+
+        if s.get("mirror_to_gist") and gist_id:
+            keep_traffic = bool(s.get("keep_traffic_node", False))
+            clean_live = filter_provider_nodes(raw_nodes, keep_traffic_node=keep_traffic) if raw_nodes else []
+            if not clean_live:
+                orig_pid = resolve_subscription_pid(s, idx)
+                fname_candidates = [resolve_subscription_gist_filename(s, orig_pid)]
+                matched_fname, prev_proxies = load_mirrored_provider_fallback(
+                    s, gist_id, fname_candidates, gist_meta=gist_meta
+                )
+                if prev_proxies:
+                    _SUBSCRIPTION_NODE_CACHE[cache_key] = prev_proxies
+                    if traffic is None:
+                        traffic = parse_traffic_from_nodes(prev_proxies)
+                        _SUBSCRIPTION_TRAFFIC_CACHE[cache_key] = traffic
+                    fallback_reused[key] = matched_fname
+                    log(
+                        f"订阅 {name} 在线拉取不可用，已触发熔断兜底：沿用 Gist 镜像 {matched_fname}（{len(prev_proxies)} 个节点）",
+                        "WARN",
+                    )
+
+        traffic_map[key] = traffic
+
+    if tb_opts["enable"]:
+        effective_order, balanced_subs = compute_traffic_balanced_order(
+            base_order=base_order,
+            prev_order=prev_order,
+            sub_names=sub_names,
+            traffic_map=traffic_map,
+            min_diff_gb=tb_opts["min_diff_gb"],
+            excluded=auto_exclude,
+        )
+        summary_parts = []
+        for k in balanced_subs:
+            b = format_traffic_badge(traffic_map.get(k))
+            summary_parts.append(f"{k}{b}" if b else k)
+        if summary_parts:
+            log(f"流量均衡排序（阈值 {tb_opts['min_diff_gb']:g}G）：{' → '.join(summary_parts)}")
+    else:
+        effective_order = base_order
+        balanced_subs = [k for k in sub_names if k not in auto_exclude]
+
+    # 生成 Gist provider 镜像文件与固定 raw URL 映射（顺序与 build_clash_stash 严格对齐）
+    ordered_subs = order_by_provider(
+        subs, effective_order, lambda item: item.get("name", "") if isinstance(item, dict) else ""
+    )
+    mirrored_files = {}
+    mirrored_provider_urls = {}
+    mirrored_reused = {}
+    for idx, s in enumerate(ordered_subs, 1):
+        if not s.get("mirror_to_gist"):
+            continue
+        name = str(s.get("name") or f"sub_{idx}")
+        key = name.strip().lower()
+        pid = resolve_subscription_pid(s, idx)
+        gist_filename = resolve_subscription_gist_filename(s, pid)
+
+        if key in fallback_reused:
+            reused_fname = fallback_reused[key]
+            mirrored_reused[pid] = reused_fname
+            if gist_id and gist_owner:
+                mirrored_provider_urls[pid] = build_gist_raw_url(gist_owner, gist_id, reused_fname)
+            continue
+
+        raw_nodes = _SUBSCRIPTION_NODE_CACHE.get(_sub_cache_key(s))
+        keep_traffic = bool(s.get("keep_traffic_node", False))
+        clean_nodes = filter_provider_nodes(raw_nodes, keep_traffic_node=keep_traffic) if raw_nodes else []
+        if clean_nodes:
+            mirrored_files[gist_filename] = yaml.safe_dump(
+                {"proxies": clean_nodes}, allow_unicode=True, sort_keys=False
+            )
+            if gist_id and gist_owner:
+                mirrored_provider_urls[pid] = build_gist_raw_url(gist_owner, gist_id, gist_filename)
+            log(f"已生成 Gist 镜像提供者 {gist_filename}（{len(clean_nodes)} 个干净节点）")
+
+    group_rename_map = {}
+    sub_badges = {}
+    if tb_opts["show_traffic_in_group"]:
+        for idx, s in enumerate(subs, 1):
+            name = str(s.get("name") or f"sub_{idx}")
+            emoji = s.get("emoji", "✈️")
+            key = name.strip().lower()
+            badge = format_traffic_badge(traffic_map.get(key))
+            if badge:
+                sub_badges[key] = badge
+                group_rename_map[f"{emoji} {name}"] = f"{emoji} {name} {badge}"
+
+    state_payload = {
+        "order": balanced_subs,
+        "min_diff_gb": tb_opts["min_diff_gb"],
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "traffic": {
+            k: {
+                "used_gb": round(t["used_gb"], 2) if isinstance(t, dict) and t.get("used_gb") is not None else None,
+                "remaining_gb": round(t["remaining_gb"], 2) if isinstance(t, dict) and t.get("remaining_gb") is not None else None,
+                "total_gb": round(t["total_gb"], 2) if isinstance(t, dict) and t.get("total_gb") is not None else None,
+                "expired": bool(t.get("expired")) if isinstance(t, dict) else False,
+            }
+            for k, t in traffic_map.items()
+            if isinstance(t, dict)
+        },
+    }
+
+    return {
+        "effective_order": effective_order,
+        "balanced_subs": balanced_subs,
+        "traffic_map": traffic_map,
+        "sub_badges": sub_badges,
+        "group_rename_map": group_rename_map,
+        "traffic_balance": tb_opts,
+        "inline_subs": bool(inline_subs or relays_cfg.get("inline_subscription_nodes")),
+        "state_payload": state_payload,
+        "mirrored_files": mirrored_files,
+        "mirrored_provider_urls": mirrored_provider_urls,
+        "mirrored_reused": mirrored_reused,
+    }
 
 
 _PROVIDER_PREFIX_RE = re.compile(r"^\[([^\]]+)\]\s*")
@@ -545,10 +1252,58 @@ def sort_groups_by_provider(entries, order):
     return sorted(entries, key=rank)
 
 
-def build_chain_pool(relays_cfg):
+def filter_and_prefix_subscription_nodes(sub, raw_nodes):
+    """按统一过滤规则清理订阅信息/公告节点并补齐 `[机场名] ` 前缀。"""
+    if not isinstance(raw_nodes, list):
+        return []
+    prefix = build_subscription_prefix(sub.get("name", "sub"))
+    result = []
+    seen = set()
+    for node in raw_nodes:
+        if not isinstance(node, dict) or not node.get("name"):
+            continue
+        raw_name = str(node["name"])
+        if str(node.get("type", "")).lower() in _EXCLUDE_PROXY_TYPES:
+            continue
+        if _EXCLUDE_NAME_RE.search(raw_name):
+            continue
+        display = raw_name if raw_name.startswith(prefix) else prefix + raw_name
+        if display in seen:
+            continue
+        seen.add(display)
+        node_copy = copy.deepcopy(node)
+        node_copy["name"] = display
+        result.append((display, node_copy))
+    return result
+
+
+def _resolve_runtime_ctx(profile_data, runtime_ctx=None):
+    """获取或按需构造运行期上下文；纯离线单测未开启流量均衡时不触发网络请求。"""
+    if isinstance(runtime_ctx, dict):
+        return runtime_ctx
+    relays_cfg = (profile_data or {}).get("relays", {}) or {}
+    tb_opts = resolve_traffic_balance_options(relays_cfg)
+    if tb_opts["enable"] or tb_opts["show_traffic_in_group"] or relays_cfg.get("inline_subscription_nodes"):
+        return prepare_runtime_context(profile_data)
+    return {
+        "effective_order": resolve_provider_order(relays_cfg),
+        "balanced_subs": [],
+        "traffic_map": {},
+        "sub_badges": {},
+        "group_rename_map": {},
+        "traffic_balance": tb_opts,
+        "inline_subs": False,
+        "state_payload": {},
+        "mirrored_files": {},
+        "mirrored_provider_urls": {},
+        "mirrored_reused": {},
+    }
+
+
+def build_chain_pool(relays_cfg, provider_order=None):
     """前置节点池：具名节点直接用原名，订阅节点内联为隐藏静态节点。
 
-    返回 [(展示名, 节点字典)]，展示名与运行时节点名保持一致（订阅前缀 + 原始节点名）。
+    返回 [(展示名, 节点字典, 是否订阅节点)]，展示名与运行时节点名保持一致（订阅前缀 + 原始节点名）。
     """
     pool, seen = [], set()
 
@@ -563,25 +1318,14 @@ def build_chain_pool(relays_cfg):
         nodes = fetch_subscription_nodes(sub)
         if not nodes:
             continue
-        prefix = build_subscription_prefix(sub.get("name", "sub"))
-        for node in nodes:
-            if not isinstance(node, dict) or not node.get("name"):
-                continue
-            raw_name = str(node["name"])
-            if str(node.get("type", "")).lower() in _EXCLUDE_PROXY_TYPES:
-                continue
-            if _EXCLUDE_NAME_RE.search(raw_name):
-                continue
-            # 订阅节点名若已自带同样的前缀，不再重复拼接（如 gist 里已是 "[TNTCloud] 香港-01"）
-            display = raw_name if raw_name.startswith(prefix) else prefix + raw_name
+        for display, node_copy in filter_and_prefix_subscription_nodes(sub, nodes):
             if display in seen:
                 continue
             seen.add(display)
-            hidden = copy.deepcopy(node)
-            hidden["name"] = HIDDEN_NODE_PREFIX + display
-            pool.append((display, hidden, True))
+            node_copy["name"] = HIDDEN_NODE_PREFIX + display
+            pool.append((display, node_copy, True))
 
-    order = resolve_provider_order(relays_cfg)
+    order = provider_order if provider_order is not None else resolve_provider_order(relays_cfg)
     if order:
         pool = order_by_provider(pool, order, lambda item: item[0])
 
@@ -688,7 +1432,7 @@ def expand_chain_exits(claude_custom, pool, chain_cfg=None, auto_exclude=None):
     return expanded, hidden, aux_groups, group_order
 
 
-def build_clash_stash(template_path, profile_data, client_type="clash"):
+def build_clash_stash(template_path, profile_data, client_type="clash", runtime_ctx=None):
     """渲染 Clash / Stash 配置。"""
     with open(template_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
@@ -696,6 +1440,13 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     claude_cfg = profile_data.get("claude_exits", {}) or {}
     relays_cfg = profile_data.get("relays", {}) or {}
     custom_rules = profile_data.get("custom_rules", {}) or {}
+    ctx = _resolve_runtime_ctx(profile_data, runtime_ctx)
+    provider_order = ctx.get("effective_order") or resolve_provider_order(relays_cfg)
+    group_rename_map = ctx.get("group_rename_map") or {}
+    should_inline_stash = (
+        client_type == "stash"
+        and (bool(ctx.get("inline_subs")) or bool(claude_cfg.get("chain_all_relay_nodes")))
+    )
     # 网络层覆盖：TUN 排除地址与 fake-ip 白名单由 profile 提供，避免把私有地址写进仓库
     net_cfg = profile_data.get("network", {}) or {}
     base_excludes = list(net_cfg.get("tun_exclude_address") or [])
@@ -709,6 +1460,16 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
         else:
             excludes = base_excludes
         config.setdefault("tun", {})["route-exclude-address"] = excludes
+    if client_type in ("clash", "clash-mobile"):
+        # 对齐 Hysteria2 / QUIC 链路速率与防 ECN 断流内核参数
+        config.setdefault("unified-delay", True)
+        config.setdefault("tcp-concurrent", True)
+        config.setdefault("keep-alive-interval", 30)
+        exp_cfg = config.get("experimental")
+        if not isinstance(exp_cfg, dict):
+            exp_cfg = {}
+            config["experimental"] = exp_cfg
+        exp_cfg.setdefault("quic-go-disable-ecn", True)
     if client_type == "clash-mobile":
         # Android 非 Root 无法稳定读取进程信息，关闭严格进程探测避免无效开销；放通 ICMP 便于排障
         config["find-process-mode"] = "off"
@@ -747,7 +1508,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     # 链路组合：每个前置节点 × 每个出口展开成固定条目，选中即完整链路
     chain_hidden, chain_groups, chain_order = [], [], []
     if claude_cfg.get("chain_all_relay_nodes"):
-        chain_pool = build_chain_pool(relays_cfg)
+        chain_pool = build_chain_pool(relays_cfg, provider_order=provider_order)
         exit_count = len([p for p in claude_custom if isinstance(p, dict) and p.get("name")])
         claude_custom, chain_hidden, chain_groups, chain_order = expand_chain_exits(
             claude_custom, chain_pool, claude_cfg.get("chain_groups"), auto_exclude=auto_exclude)
@@ -755,7 +1516,6 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
         log(f"海外出口链路组合：前置节点 {len(chain_pool)} 个 × 出口 {exit_count} 个 = {combo_count} 条组合"
             f"（另含 {exit_count} 条原出口、{len(chain_groups)} 个组合策略组）")
 
-    provider_order = resolve_provider_order(relays_cfg)
     relay_subs = order_by_provider(
         relays_cfg.get("subscriptions", []) or [], provider_order,
         lambda item: item.get("name", "") if isinstance(item, dict) else "")
@@ -835,26 +1595,56 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             all_proxies.append(hidden_proxy)
             seen_proxy_names.add(hidden_proxy["name"])
 
-    config["proxies"] = all_proxies
-
     providers = {}
     relay_provider_ids = []
     auto_provider_ids = []
     claude_provider_ids = []
+    relay_sub_entries = []
+    stash_all_inlined_nodes = []
+    stash_auto_inlined_nodes = []
 
+    mirrored_urls = ctx.get("mirrored_provider_urls") or {}
     for idx, s in enumerate(relay_subs, 1):
         if not isinstance(s, dict) or not s.get("url"):
             continue
-        pid = s.get("id") or f"{sanitize_id(s.get('name', f'sub_{idx}'))}_{idx}"
+        pid = resolve_subscription_pid(s, idx)
+        sub_name = s.get("name", pid)
+        excluded = is_excluded_from_auto(sub_name, auto_exclude)
+        prefix = build_subscription_prefix(sub_name)
+
+        # Stash 会忽略 Mihomo 专有的 proxy-providers.override.additional-prefix 与 exclude-filter，
+        # 因此在拉取成功时直接将过滤并加好 [机场名] 前缀的节点内联到 proxies，避免丢失前缀或混入公告假节点。
+        inlined_names = None
+        if should_inline_stash:
+            raw_nodes = fetch_subscription_nodes(s)
+            filtered = filter_and_prefix_subscription_nodes(s, raw_nodes) if raw_nodes else []
+            if filtered:
+                inlined_names = []
+                for display_name, node_copy in filtered:
+                    if display_name not in seen_proxy_names:
+                        all_proxies.append(node_copy)
+                        seen_proxy_names.add(display_name)
+                    if display_name not in inlined_names:
+                        inlined_names.append(display_name)
+                    if display_name not in stash_all_inlined_nodes:
+                        stash_all_inlined_nodes.append(display_name)
+                    if not excluded and display_name not in stash_auto_inlined_nodes:
+                        stash_auto_inlined_nodes.append(display_name)
+
+        relay_sub_entries.append((idx, s, pid, inlined_names))
+        if inlined_names is not None:
+            continue
+
         relay_provider_ids.append(pid)
-        if not is_excluded_from_auto(s.get("name", pid), auto_exclude):
+        if not excluded:
             auto_provider_ids.append(pid)
-        prefix = build_subscription_prefix(s.get("name", pid))
 
         is_primary = (idx == 1)
+        is_mirrored = pid in mirrored_urls
+        provider_url = mirrored_urls[pid] if is_mirrored else s["url"]
         prov = {
             "type": "http",
-            "url": s["url"],
+            "url": provider_url,
             "path": f"./proxy-providers/{pid}.yaml",
             "interval": 86400,
             "proxy": "DIRECT",
@@ -873,10 +1663,12 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                 "dialer-proxy": ""
             }
         }
-        if s.get("user_agent"):
+        if s.get("user_agent") and not is_mirrored:
             prov["header"] = {"User-Agent": [s["user_agent"]]}
             prov["headers"] = {"User-Agent": [s["user_agent"]]}
         providers[pid] = prov
+
+    config["proxies"] = all_proxies
 
     for idx, s in enumerate(claude_subs, 1):
         if not isinstance(s, dict) or not s.get("url"):
@@ -913,14 +1705,15 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
     airport_auto_groups = []
     airport_select_groups = []
 
-    for idx, (s, pid) in enumerate(zip(relay_subs, relay_provider_ids), 1):
+    for idx, s, pid, inlined_names in relay_sub_entries:
         name = s.get("name", pid)
         emoji = s.get("emoji", "✈️")
         opt_name = f"⚡ {name} 自动择优"
-        select_name = f"{emoji} {name}"
+        base_select = f"{emoji} {name}"
+        select_name = group_rename_map.get(base_select, base_select)
 
         is_primary = (idx == 1)
-        airport_auto_groups.append({
+        auto_grp = {
             "name": opt_name,
             "type": "url-test",
             "url": DEFAULT_PROBE_URL,
@@ -928,13 +1721,19 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             "interval": DEFAULT_PRIMARY_INTERVAL if is_primary else DEFAULT_STANDBY_INTERVAL,
             "timeout": DEFAULT_TIMEOUT,
             "tolerance": DEFAULT_TOLERANCE,
-            "use": [pid]
-        })
-        airport_select_groups.append({
+        }
+        select_grp = {
             "name": select_name,
             "type": "select",
-            "use": [pid]
-        })
+        }
+        if inlined_names is not None:
+            auto_grp["proxies"] = list(inlined_names)
+            select_grp["proxies"] = list(inlined_names)
+        else:
+            auto_grp["use"] = [pid]
+            select_grp["use"] = [pid]
+        airport_auto_groups.append(auto_grp)
+        airport_select_groups.append(select_grp)
 
     # 非链路的普通静态中转节点（排除 dialer-proxy 链式节点与 🔗 隐藏节点），供 include_relay_nodes 复用
     plain_relay_custom_names = []
@@ -978,7 +1777,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             if isinstance(p, dict) and "name" in p:
                 g_nodes.append(p["name"])
             elif isinstance(p, str):
-                g_nodes.append(p)
+                g_nodes.append(group_rename_map.get(p, p))
         if g_def.get("filter"):
             pat = g_def["filter"]
             for p_name in relay_custom_names:
@@ -1017,7 +1816,10 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             base_nodes = [n for n in g_nodes if n != "DIRECT"]
             include_relays = bool(g_def.get("include_relay_nodes"))
             if include_relays:
-                relay_nodes = [n for n in plain_relay_custom_names if n not in base_nodes]
+                relay_nodes = [
+                    n for n in (stash_all_inlined_nodes + plain_relay_custom_names)
+                    if n not in base_nodes
+                ]
                 if base_nodes:
                     proxies_list = base_nodes + ["DIRECT"] + relay_nodes
                 elif relay_nodes:
@@ -1045,16 +1847,17 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
 
     relay_proxies_summary = ["⚡ 自动择优", "🛟 Fallback"]
     provider_entries = []
-    for s in relay_subs:
-        name = s.get("name", "")
-        emoji = s.get("emoji", "✈️")
-        provider_entries.extend([f"⚡ {name} 自动择优", f"{emoji} {name}"])
+    for ag, sg in zip(airport_auto_groups, airport_select_groups):
+        provider_entries.extend([ag["name"], sg["name"]])
     provider_entries.extend([g["name"] for g in custom_auto_groups])
     provider_entries.extend([g["name"] for g in custom_select_groups])
     relay_proxies_summary.extend(sort_groups_by_provider(provider_entries, provider_order))
+    for n in stash_all_inlined_nodes:
+        if n not in relay_proxies_summary:
+            relay_proxies_summary.append(n)
     relay_proxies_summary.extend(relay_custom_names)
 
-    auto_custom_names = [
+    auto_custom_names = list(stash_auto_inlined_nodes) + [
         name for name in relay_custom_names
         if not is_excluded_from_auto(name, auto_exclude)
     ]
@@ -1094,7 +1897,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                         if isinstance(p, dict) and "name" in p:
                             r_proxies.append(p["name"])
                         elif isinstance(p, str):
-                            r_proxies.append(p)
+                            r_proxies.append(group_rename_map.get(p, p))
                     g["proxies"] = r_proxies
                 else:
                     g["proxies"] = relay_proxies_summary
@@ -1134,7 +1937,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
                         if isinstance(p, dict) and "name" in p:
                             fb_proxies.append(p["name"])
                         elif isinstance(p, str):
-                            fb_proxies.append(p)
+                            fb_proxies.append(group_rename_map.get(p, p))
                     g["proxies"] = fb_proxies
                 elif auto_custom_names:
                     g["proxies"] = auto_custom_names.copy()
@@ -1182,7 +1985,10 @@ def build_clash_stash(template_path, profile_data, client_type="clash"):
             if relay_provider_ids:
                 g["use"] = relay_provider_ids
             pattern = region_regexes[g_name]
-            matched_custom = [p for p in relay_custom_names if re.search(pattern, p)]
+            matched_custom = [
+                p for p in (stash_all_inlined_nodes + relay_custom_names)
+                if re.search(pattern, p)
+            ]
             g["proxies"] = matched_custom
             new_groups.append(g)
 
@@ -1307,6 +2113,168 @@ def _quote_loon_field(val, always_quote=False):
     return text
 
 
+def sanitize_loon_name(name):
+    """清理 Loon 节点/组名中会破坏 INI 解析的逗号与等号。"""
+    return str(name or "").replace(",", "，").replace("=", "-").strip()
+
+
+def format_loon_proxy_line(name, p):
+    """将常见 Clash 代理节点字典渲染为 Loon 原生 [Proxy] 行；不支持协议返回 None。"""
+    p_type = str(p.get("type", "")).lower()
+    safe_name = sanitize_loon_name(name)
+    server = p.get("server")
+    port = p.get("port")
+    if p_type == "wireguard":
+        return format_loon_wireguard_line(safe_name, p)
+    if p_type == "tailscale":
+        return format_loon_tailscale_line(safe_name, p)
+    if not server or port in (None, ""):
+        return None
+
+    username = p.get("username")
+    password = p.get("password")
+    has_auth = (username not in (None, "")) or (password not in (None, ""))
+    udp_flag = p.get("udp")
+    tfo_flag = p.get("tfo")
+
+    if p_type in ("socks5", "http", "https"):
+        if has_auth:
+            user_s = _quote_loon_field(username or "")
+            pwd_s = _quote_loon_field(password or "", always_quote=True)
+            parts = [p_type, str(server), str(port), user_s, pwd_s]
+        else:
+            parts = [p_type.capitalize(), str(server), str(port)]
+        if p_type == "socks5" and udp_flag is True:
+            parts.append("udp=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type == "anytls":
+        parts = ["anytls", str(server), str(port), _quote_loon_field(password or "")]
+        if udp_flag is True:
+            parts.append("udp=true")
+        if p.get("sni"):
+            parts.append(f"sni={p['sni']}")
+        if p.get("skip-cert-verify") is True:
+            parts.append("skip-cert-verify=true")
+        if tfo_flag is True:
+            parts.append("fast-open=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type in ("ss", "shadowsocks"):
+        cipher = p.get("cipher")
+        if not cipher:
+            return None
+        parts = [
+            "Shadowsocks",
+            str(server),
+            str(port),
+            str(cipher),
+            _quote_loon_field(password or "", always_quote=True),
+        ]
+        plugin = str(p.get("plugin") or "").lower()
+        plugin_opts = p.get("plugin-opts") if isinstance(p.get("plugin-opts"), dict) else {}
+        if plugin == "obfs":
+            if plugin_opts.get("mode"):
+                parts.append(f"obfs-name={plugin_opts['mode']}")
+            if plugin_opts.get("host"):
+                parts.append(f"obfs-host={plugin_opts['host']}")
+            if plugin_opts.get("path"):
+                parts.append(f"obfs-uri={plugin_opts['path']}")
+        if udp_flag is True:
+            parts.append("udp=true")
+        if tfo_flag is True:
+            parts.append("fast-open=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type == "trojan":
+        parts = ["Trojan", str(server), str(port), _quote_loon_field(password or "", always_quote=True)]
+        if p.get("sni"):
+            parts.append(f"sni={p['sni']}")
+        if p.get("skip-cert-verify") is True:
+            parts.append("skip-cert-verify=true")
+        if str(p.get("network") or "").lower() == "ws":
+            ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+            parts.append("transport=ws")
+            if ws_opts.get("path"):
+                parts.append(f"path={ws_opts['path']}")
+            headers = ws_opts.get("headers") if isinstance(ws_opts.get("headers"), dict) else {}
+            if headers.get("Host"):
+                parts.append(f"host={headers['Host']}")
+        if udp_flag is True:
+            parts.append("udp=true")
+        if tfo_flag is True:
+            parts.append("fast-open=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type == "hysteria2":
+        parts = ["Hysteria2", str(server), str(port), _quote_loon_field(password or "", always_quote=True)]
+        if p.get("sni"):
+            parts.append(f"sni={p['sni']}")
+        if p.get("skip-cert-verify") is True:
+            parts.append("skip-cert-verify=true")
+        if udp_flag is not False:
+            parts.append("udp=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type == "vmess":
+        uuid = p.get("uuid")
+        if not uuid:
+            return None
+        cipher = p.get("cipher", "auto")
+        parts = ["vmess", str(server), str(port), str(cipher), _quote_loon_field(uuid, always_quote=True)]
+        if p.get("tls") is True:
+            parts.append("over-tls=true")
+        sni = p.get("servername") or p.get("sni")
+        if sni:
+            parts.append(f"sni={sni}")
+        if p.get("skip-cert-verify") is True:
+            parts.append("skip-cert-verify=true")
+        if str(p.get("network") or "").lower() == "ws":
+            ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+            parts.append("transport=ws")
+            if ws_opts.get("path"):
+                parts.append(f"path={ws_opts['path']}")
+            headers = ws_opts.get("headers") if isinstance(ws_opts.get("headers"), dict) else {}
+            if headers.get("Host"):
+                parts.append(f"host={headers['Host']}")
+        if udp_flag is True:
+            parts.append("udp=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    if p_type == "vless":
+        uuid = p.get("uuid")
+        if not uuid:
+            return None
+        parts = ["VLESS", str(server), str(port), _quote_loon_field(uuid, always_quote=True)]
+        if p.get("flow"):
+            parts.append(f"flow={p['flow']}")
+        if p.get("tls") is True:
+            parts.append("over-tls=true")
+        sni = p.get("servername") or p.get("sni")
+        if sni:
+            parts.append(f"sni={sni}")
+        if p.get("skip-cert-verify") is True:
+            parts.append("skip-cert-verify=true")
+        ropts = p.get("reality-opts") if isinstance(p.get("reality-opts"), dict) else {}
+        if ropts.get("public-key"):
+            parts.append(f"public-key={ropts['public-key']}")
+        if ropts.get("short-id"):
+            parts.append(f"short-id={ropts['short-id']}")
+        if str(p.get("network") or "").lower() == "ws":
+            ws_opts = p.get("ws-opts") if isinstance(p.get("ws-opts"), dict) else {}
+            parts.append("transport=ws")
+            if ws_opts.get("path"):
+                parts.append(f"path={ws_opts['path']}")
+            headers = ws_opts.get("headers") if isinstance(ws_opts.get("headers"), dict) else {}
+            if headers.get("Host"):
+                parts.append(f"host={headers['Host']}")
+        if udp_flag is True:
+            parts.append("udp=true")
+        return f"{safe_name} = " + ",".join(parts)
+
+    return None
+
+
 def format_ini_proxy_line(client_type, name, p, hop=None):
     """将代理节点字典渲染为 Surge / Shadowrocket / Loon / QX 的节点行，保留鉴权参数。"""
     p_type = str(p.get("type", "socks5")).lower()
@@ -1340,21 +2308,10 @@ def format_ini_proxy_line(client_type, name, p, hop=None):
         return f"{name} = " + ", ".join(fields)
 
     if client_type == "loon":
-        if p_type == "wireguard":
-            return format_loon_wireguard_line(name, p)
-        if p_type == "tailscale":
-            return format_loon_tailscale_line(name, p)
-        if p_type in ("socks5", "http", "https"):
-            if has_auth:
-                user_s = _quote_loon_field(username or "")
-                pwd_s = _quote_loon_field(password or "", always_quote=True)
-                parts = [p_type, str(server), str(port), user_s, pwd_s]
-            else:
-                parts = [p_type.capitalize(), str(server), str(port)]
-            if p_type == "socks5" and udp_flag is True:
-                parts.append("udp=true")
-            return f"{name} = " + ",".join(parts)
-        return f"{name} = {p_type.capitalize()},{server},{port}"
+        line = format_loon_proxy_line(name, p)
+        if line is not None:
+            return line
+        return f"{sanitize_loon_name(name)} = {p_type.capitalize()},{server},{port}"
 
     if client_type == "qx":
         parts = [f"{p_type}={server}:{port}"]
@@ -1371,16 +2328,20 @@ def format_ini_proxy_line(client_type, name, p, hop=None):
     return f"{name} = {p_type}, {server}, {port}"
 
 
-def build_ini_based_client(template_path, profile_data, client_type="surge"):
+def build_ini_based_client(template_path, profile_data, client_type="surge", runtime_ctx=None):
     """渲染 Surge / Loon / Shadowrocket / Quantumult X 配置。"""
     content = template_path.read_text(encoding="utf-8")
     claude_cfg = profile_data.get("claude_exits", {}) or {}
     relays_cfg = profile_data.get("relays", {}) or {}
     custom_rules = profile_data.get("custom_rules", {}) or {}
 
+    ctx = _resolve_runtime_ctx(profile_data, runtime_ctx)
     use_relay_chain = claude_cfg.get("use_relay_chain", False)
     claude_custom = claude_cfg.get("custom_proxies", []) or []
-    provider_order = resolve_provider_order(relays_cfg)
+    provider_order = ctx.get("effective_order") or resolve_provider_order(relays_cfg)
+    group_rename_map = ctx.get("group_rename_map") or {}
+    sub_badges = ctx.get("sub_badges") or {}
+    should_inline_loon = client_type == "loon" and bool(ctx.get("inline_subs"))
     auto_exclude = resolve_auto_exclude(relays_cfg)
     relay_subs = order_by_provider(
         relays_cfg.get("subscriptions", []) or [], provider_order,
@@ -1393,11 +2354,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
     proxy_lines = []
     claude_names = []
     relay_names = []
+    seen_proxy_names = set()
     claude_chained_map = {}
 
     for p in claude_custom:
         name = p.get("name", "Claude_Proxy")
         claude_names.append(name)
+        seen_proxy_names.add(name)
 
         hop = resolve_node_dialer_proxy(p, default_chain=use_relay_chain)
         if hop:
@@ -1411,22 +2374,29 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
 
         hop = resolve_node_dialer_proxy(p, default_chain=False)
 
-        # 协议兼容性过滤：跳过 INI 类客户端不支持的现代核心专有协议 (如 AnyTLS)
+        # 协议兼容性过滤：Loon 原生支持 AnyTLS/VLESS；其余 INI 客户端跳过不支持的专有协议
         if client_type == "surge":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
+                seen_proxy_names.add(name)
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "shadowrocket":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
+                seen_proxy_names.add(name)
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "loon":
-            if p_type in ["ss", "socks5", "http", "vmess", "trojan", "wireguard", "hysteria2"]:
-                relay_names.append(name)
-                proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
+            if p_type in ["ss", "shadowsocks", "socks5", "http", "vmess", "vless", "trojan", "wireguard", "hysteria2", "anytls"]:
+                safe_name = sanitize_loon_name(name)
+                line = format_loon_proxy_line(safe_name, p)
+                if line is not None and safe_name not in seen_proxy_names:
+                    relay_names.append(safe_name)
+                    seen_proxy_names.add(safe_name)
+                    proxy_lines.append(line)
         elif client_type == "qx":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan"]:
                 relay_names.append(name)
+                seen_proxy_names.add(name)
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
     diy_groups = extract_diy_groups(profile_data)
@@ -1446,36 +2416,79 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
             if p_type == "tailscale" and client_type != "loon":
                 continue
             seen_diy_names.add(name)
+            seen_proxy_names.add(name)
             hop = resolve_node_dialer_proxy(p, default_chain=False)
             proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
-    # 2. 插入节点
+    # 2. Loon 订阅节点内联（补齐 [机场名] 前缀、过滤公告假节点、支持分机场与流量标签）
+    loon_remote_lines = []
+    loon_relay_refs = []
+    loon_auto_refs = []
+    loon_airport_group_lines = []
+    loon_inlined_all_nodes = []
+    if client_type == "loon":
+        for i, s in enumerate(relay_subs, 1):
+            if not isinstance(s, dict) or not s.get("url"):
+                continue
+            s_name = str(s.get("name") or f"sub_{i}")
+            emoji = s.get("emoji", "✈️")
+            excluded = is_excluded_from_auto(s_name, auto_exclude)
+            inlined_nodes = []
+            if should_inline_loon:
+                raw_nodes = fetch_subscription_nodes(s)
+                filtered = filter_and_prefix_subscription_nodes(s, raw_nodes) if raw_nodes else []
+                for display_name, node_copy in filtered:
+                    safe_name = sanitize_loon_name(display_name)
+                    line = format_loon_proxy_line(safe_name, node_copy)
+                    if line is None:
+                        continue
+                    if safe_name not in seen_proxy_names:
+                        seen_proxy_names.add(safe_name)
+                        proxy_lines.append(line)
+                    if safe_name not in inlined_nodes:
+                        inlined_nodes.append(safe_name)
+                    if safe_name not in loon_inlined_all_nodes:
+                        loon_inlined_all_nodes.append(safe_name)
+
+            if inlined_nodes:
+                opt_name = f"⚡ {s_name} 自动择优"
+                base_select = f"{emoji} {s_name}"
+                select_name = group_rename_map.get(base_select, base_select)
+                interval = DEFAULT_PRIMARY_INTERVAL if i == 1 else DEFAULT_STANDBY_INTERVAL
+                node_csv = ",".join(inlined_nodes)
+                loon_airport_group_lines.append(
+                    f"{opt_name} = url-test,{node_csv},url={DEFAULT_PROBE_URL},interval={interval},tolerance={DEFAULT_TOLERANCE}"
+                )
+                loon_airport_group_lines.append(f"{select_name} = select,{node_csv}")
+                loon_relay_refs.extend([opt_name, select_name])
+                if not excluded:
+                    loon_auto_refs.extend(inlined_nodes)
+            else:
+                loon_remote_lines.append(f"{s_name} = {s['url']}")
+                loon_relay_refs.append(s_name)
+                if not excluded:
+                    loon_auto_refs.append(s_name)
+
+    # 3. 插入节点
     if client_type in ["surge", "shadowrocket", "loon"]:
         content = content.replace("[Proxy]\n", "[Proxy]\n" + "\n".join(proxy_lines) + "\n" if proxy_lines else "[Proxy]\n")
     elif client_type == "qx":
         content = content.replace("[server_local]\n", "[server_local]\n" + "\n".join(proxy_lines) + "\n" if proxy_lines else "[server_local]\n")
 
-    # 3. 插入远程订阅
+    # 4. 插入远程订阅与机场分组
     if client_type == "loon":
-        remote_lines = []
-        loon_sub_names = []
-        loon_auto_subs = []
-        for i, s in enumerate(relay_subs, 1):
-            if s.get("url"):
-                s_name = s.get("name", f"sub_{i}")
-                remote_lines.append(f"{s_name} = {s['url']}")
-                loon_sub_names.append(s_name)
-                if not is_excluded_from_auto(s_name, auto_exclude):
-                    loon_auto_subs.append(s_name)
-        content = content.replace("[Remote Proxy]\n", "[Remote Proxy]\n" + "\n".join(remote_lines) + "\n")
-        if loon_sub_names:
-            sub_csv = ",".join(loon_sub_names)
+        if loon_remote_lines:
+            content = content.replace("[Remote Proxy]\n", "[Remote Proxy]\n" + "\n".join(loon_remote_lines) + "\n")
+        else:
+            content = content.replace("[Remote Proxy]\n\n", "")
+        if loon_relay_refs:
+            sub_csv = ",".join(loon_relay_refs)
             content = content.replace(
                 "🔀 中转节点 = select,⚡ 自动择优,🛟 Fallback",
                 f"🔀 中转节点 = select,{sub_csv},⚡ 自动择优,🛟 Fallback",
             )
-        if loon_auto_subs:
-            auto_csv = ",".join(loon_auto_subs)
+        if loon_auto_refs:
+            auto_csv = ",".join(loon_auto_refs)
             content = content.replace(
                 "⚡ 自动择优 = url-test,url=",
                 f"⚡ 自动择优 = url-test,{auto_csv},url=",
@@ -1489,6 +2502,27 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                     "🛟 Fallback = fallback,url=",
                     f"🛟 Fallback = fallback,{auto_csv},url=",
                 )
+        if loon_airport_group_lines:
+            content = content.replace(
+                "🌐 海外服务 = ",
+                "\n".join(loon_airport_group_lines) + "\n🌐 海外服务 = ",
+            )
+        if loon_inlined_all_nodes or relay_names:
+            loon_region_pool = loon_inlined_all_nodes + [n for n in relay_names if n not in loon_inlined_all_nodes]
+            region_regexes = {
+                "🇭🇰 香港节点": r"(?i)港|hk|hongkong|hong kong",
+                "🇯🇵 日本节点": r"(?i)日|jp|japan",
+                "🇺🇸 美国节点": r"(?i)美|us|united states",
+                "🇸🇬 新加坡节点": r"(?i)新|sg|singapore",
+                "🇹🇼 台湾节点": r"(?i)台|tw|taiwan",
+            }
+            for r_name, r_pat in region_regexes.items():
+                matched = [n for n in loon_region_pool if re.search(r_pat, n)]
+                if matched:
+                    content = content.replace(
+                        f"{r_name} = select,🔀 中转节点",
+                        f"{r_name} = select,{','.join(matched)}",
+                    )
         # 填充 Loon 的 [Proxy Chain]
         chain_lines = []
         for name, hop in claude_chained_map.items():
@@ -1505,9 +2539,11 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
         sub_names = []
         for i, s in enumerate(relay_subs, 1):
             if s.get("url"):
-                s_name = s.get("name", f"Sub_{i}")
-                sub_names.append(s_name)
-                sub_group_lines.append(f"{s_name} = select, policy-path=\"{s['url']}\"")
+                s_name = str(s.get("name", f"Sub_{i}"))
+                badge = sub_badges.get(s_name.strip().lower(), "")
+                disp_name = f"{s_name} {badge}" if badge else s_name
+                sub_names.append(disp_name)
+                sub_group_lines.append(f"{disp_name} = select, policy-path=\"{s['url']}\"")
         if sub_group_lines:
             content = content.replace("[Proxy Group]\n", "[Proxy Group]\n" + "\n".join(sub_group_lines) + "\n")
             if sub_names:
@@ -1518,9 +2554,11 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
         sub_names = []
         for i, s in enumerate(relay_subs, 1):
             if s.get("url"):
-                s_name = s.get("name", f"Sub_{i}")
-                sub_names.append(s_name)
-                sub_group_lines.append(f"{s_name} = select, policy-path=\"{s['url']}\"")
+                s_name = str(s.get("name", f"Sub_{i}"))
+                badge = sub_badges.get(s_name.strip().lower(), "")
+                disp_name = f"{s_name} {badge}" if badge else s_name
+                sub_names.append(disp_name)
+                sub_group_lines.append(f"{disp_name} = select, policy-path=\"{s['url']}\"")
         if sub_group_lines:
             content = content.replace("[Proxy Group]\n", "[Proxy Group]\n" + "\n".join(sub_group_lines) + "\n")
             if sub_names:
@@ -1547,7 +2585,7 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                 if isinstance(p, dict) and "name" in p:
                     fb_nodes.append(p["name"])
                 elif isinstance(p, str):
-                    fb_nodes.append(p)
+                    fb_nodes.append(group_rename_map.get(p, p))
             if fb_nodes:
                 if client_type == "surge":
                     content = content.replace("🛟 Fallback = fallback, url=", f"🛟 Fallback = fallback, {', '.join(fb_nodes)}, url=")
@@ -1575,7 +2613,7 @@ def build_ini_based_client(template_path, profile_data, client_type="surge"):
                 if isinstance(p, dict) and "name" in p:
                     g_nodes.append(p["name"])
                 elif isinstance(p, str):
-                    g_nodes.append(p)
+                    g_nodes.append(group_rename_map.get(p, p))
             if g_def.get("filter"):
                 pat = g_def["filter"]
                 for p_name in relay_names:
@@ -1798,8 +2836,32 @@ def main():
     parser.add_argument("--skip-validation", action="store_true", help="跳过 mihomo 静态内核校验")
     args = parser.parse_args()
 
-    profile_data = load_profile(profile_path=args.profile, gist_id=args.gist_id)
+    target_gist_id = args.publish_gist or args.gist_id
+    gist_meta = fetch_gist_metadata(target_gist_id) if target_gist_id else {}
+    gist_owner = gist_meta.get("owner") if isinstance(gist_meta, dict) else None
+
+    profile_data = load_profile(
+        profile_path=args.profile,
+        gist_id=args.gist_id,
+        gist_meta=gist_meta if args.gist_id == target_gist_id else None,
+    )
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 读取上次生效的机场顺序状态，并一次性拉取订阅节点、流量头与 Gist provider 镜像
+    prev_state = load_traffic_state(
+        gist_id=args.gist_id,
+        gist_meta=gist_meta if args.gist_id == target_gist_id else None,
+    )
+    prev_order = prev_state.get("order") if isinstance(prev_state, dict) else None
+    runtime_ctx = prepare_runtime_context(
+        profile_data,
+        prev_order=prev_order,
+        fetch_subs=True,
+        inline_subs=True,
+        gist_id=target_gist_id,
+        gist_owner=gist_owner,
+        gist_meta=gist_meta,
+    )
 
     output_files = {
         "claude-citadel-clash.yaml": OUTPUT_DIR / "claude-citadel-clash.yaml",
@@ -1811,28 +2873,33 @@ def main():
         "claude-citadel-qx.conf": OUTPUT_DIR / "claude-citadel-qx.conf"
     }
 
+    for mirror_fname, mirror_yaml in (runtime_ctx.get("mirrored_files") or {}).items():
+        mirror_path = OUTPUT_DIR / mirror_fname
+        mirror_path.write_text(mirror_yaml, encoding="utf-8")
+        output_files[mirror_fname] = mirror_path
+
     # 1. 渲染 Clash 与 Stash
     log("正在渲染 Clash / Mihomo 配置...")
-    clash_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash")
+    clash_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash", runtime_ctx=runtime_ctx)
     with open(output_files["claude-citadel-clash.yaml"], "w", encoding="utf-8") as f:
         yaml.dump(clash_cfg, f, allow_unicode=True, sort_keys=False)
 
     log("正在渲染移动端 Clash / Mihomo 配置...")
-    clash_mobile_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash-mobile")
+    clash_mobile_cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile_data, client_type="clash-mobile", runtime_ctx=runtime_ctx)
     with open(output_files["claude-citadel-clash-mobile.yaml"], "w", encoding="utf-8") as f:
         yaml.dump(clash_mobile_cfg, f, allow_unicode=True, sort_keys=False)
 
     log("正在渲染 Stash 配置...")
-    stash_cfg = build_clash_stash(TEMPLATES_DIR / "stash.yaml", profile_data, client_type="stash")
+    stash_cfg = build_clash_stash(TEMPLATES_DIR / "stash.yaml", profile_data, client_type="stash", runtime_ctx=runtime_ctx)
     with open(output_files["claude-citadel-stash.yaml"], "w", encoding="utf-8") as f:
         yaml.dump(stash_cfg, f, allow_unicode=True, sort_keys=False)
 
     # 2. 渲染 Surge, Loon, Shadowrocket, Quantumult X
     log("正在渲染 Surge / Loon / Shadowrocket / Quantumult X 配置...")
-    output_files["claude-citadel-surge.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "surge.conf", profile_data, "surge"), encoding="utf-8")
-    output_files["claude-citadel-loon.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "loon.conf", profile_data, "loon"), encoding="utf-8")
-    output_files["claude-citadel-shadowrocket.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "shadowrocket.conf", profile_data, "shadowrocket"), encoding="utf-8")
-    output_files["claude-citadel-qx.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "qx.conf", profile_data, "qx"), encoding="utf-8")
+    output_files["claude-citadel-surge.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "surge.conf", profile_data, "surge", runtime_ctx=runtime_ctx), encoding="utf-8")
+    output_files["claude-citadel-loon.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "loon.conf", profile_data, "loon", runtime_ctx=runtime_ctx), encoding="utf-8")
+    output_files["claude-citadel-shadowrocket.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "shadowrocket.conf", profile_data, "shadowrocket", runtime_ctx=runtime_ctx), encoding="utf-8")
+    output_files["claude-citadel-qx.conf"].write_text(build_ini_based_client(TEMPLATES_DIR / "qx.conf", profile_data, "qx", runtime_ctx=runtime_ctx), encoding="utf-8")
 
     # 3. 离线内核校验
     if not args.skip_validation:
@@ -1842,6 +2909,17 @@ def main():
         if not (ok_clash and ok_clash_mobile and ok_stash):
             log("配置内核检验未通过，紧急熔断终止，未发布到任何远程端！", "ERROR")
             sys.exit(1)
+
+    # 4. 持久化流量排序滞回状态
+    if runtime_ctx.get("traffic_balance", {}).get("enable"):
+        state_path = OUTPUT_DIR / TRAFFIC_STATE_FILENAME
+        state_path.write_text(
+            json.dumps(runtime_ctx["state_payload"], indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        output_files[TRAFFIC_STATE_FILENAME] = state_path
+        if not args.gist_id:
+            save_traffic_state(runtime_ctx["state_payload"])
 
     log("全平台客户端配置全部生成完毕！", "SUCCESS")
 
