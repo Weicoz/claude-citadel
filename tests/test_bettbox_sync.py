@@ -58,7 +58,7 @@ class TestBettboxDesktopPatchAndSync(unittest.TestCase):
 
         self.assertEqual(patch["schemaVersion"], 1)
         self.assertEqual(patch["target"], "bettbox-desktop")
-        self.assertIs(patch["overrideDns"], False)
+        self.assertNotIn("overrideDns", patch)
         self.assertIs(patch["overrideSniffer"], False)
         self.assertIs(patch["overrideExperimental"], False)
         self.assertIs(patch["networkProps"]["bypassPrivateRoute"], True)
@@ -189,7 +189,7 @@ class TestBettboxDesktopPatchAndSync(unittest.TestCase):
 
             after = json.loads(cfg_path.read_text(encoding="utf-8"))
             # 白名单键已生效
-            self.assertIs(after["overrideDns"], False)
+            self.assertNotIn("overrideDns", after)
             self.assertIs(after["overrideSniffer"], False)
             self.assertIs(after["overrideExperimental"], False)
             self.assertIs(after["networkProps"]["bypassPrivateRoute"], True)

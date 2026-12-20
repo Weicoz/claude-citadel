@@ -27,7 +27,7 @@ import urllib.error
 import urllib.request
 
 ALLOWED_META_KEYS = frozenset({"schemaVersion", "target"})
-ALLOWED_TOP_BOOL_KEYS = frozenset({"overrideDns", "overrideSniffer", "overrideExperimental"})
+ALLOWED_TOP_BOOL_KEYS = frozenset({"overrideSniffer", "overrideExperimental"})
 ALLOWED_TOP_KEYS = ALLOWED_META_KEYS | ALLOWED_TOP_BOOL_KEYS | frozenset({"networkProps", "patchClashConfig"})
 ALLOWED_NETWORK_PROPS_KEYS = frozenset({"bypassPrivateRoute", "bypassPrivateRouteAddress"})
 ALLOWED_PATCH_CLASH_KEYS = frozenset({"ipv6", "tun"})

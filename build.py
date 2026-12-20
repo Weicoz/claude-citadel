@@ -86,10 +86,10 @@ def build_bettbox_desktop_patch(profile_data):
         custom_excludes = _dedup_cidrs(net_cfg.get("tun_exclude_address"))
 
     bypass_list = _dedup_cidrs(list(BETTBOX_DEFAULT_DESKTOP_BYPASS_PRIVATE_ROUTES) + custom_excludes)
+    # 注：Bettbox v1.20.0 Config 顶层仅持久化 overrideNtp/overrideSniffer/overrideTunnel/overrideExperimental（无 overrideDns）
     return {
         "schemaVersion": 1,
         "target": "bettbox-desktop",
-        "overrideDns": False,
         "overrideSniffer": False,
         "overrideExperimental": False,
         "networkProps": {
