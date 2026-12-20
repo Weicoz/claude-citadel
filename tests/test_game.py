@@ -13,7 +13,13 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from build import build_clash_stash, build_ini_based_client, validate_with_mihomo
+from build import (
+    build_clash_stash,
+    build_ini_based_client,
+    prepare_runtime_context,
+    validate_re2_regex,
+    validate_with_mihomo,
+)
 
 TEMPLATES_DIR = ROOT / "templates"
 GAME_GROUP_NAME = "🕹️ Game"
@@ -354,6 +360,270 @@ class TestGameRouting(unittest.TestCase):
             "d2psesh1x3i95y.cloudfront.net",
         ]:
             self.assertIn(domain, content)
+
+
+def _fake_placeholder_subscription_nodes(sub, timeout=30):
+    name = sub.get("name", "sub")
+    if name == "alpha":
+        return [
+            {"name": "JP Standard 01", "type": "ss", "server": "198.51.100.21", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+            {"name": "SG Standard 02", "type": "ss", "server": "198.51.100.22", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+            {"name": "JP ExcludedTag 03", "type": "ss", "server": "198.51.100.23", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+        ]
+    if name == "beta":
+        return [
+            {"name": "[Region US] Direct 1", "type": "ss", "server": "198.51.100.31", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+            {"name": "[Region US] Direct 2", "type": "ss", "server": "198.51.100.32", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+        ]
+    return [
+        {"name": "HK Unselected 01", "type": "ss", "server": "198.51.100.41", "port": 8388, "cipher": "aes-256-gcm", "password": "test"},
+    ]
+
+
+class TestDynamicProviderFilterGroup(unittest.TestCase):
+    """通用动态 provider 过滤组、RE2 校验、父组前列挂载与三端兼容性测试（仅使用虚构占位符）。"""
+
+    FILTER_GROUP_NAME = "✅ Filtered Pool"
+    FILTER_REGEX = r"(^\[alpha\] |\[Region US\] Direct 1$)"
+    EXCLUDE_REGEX = "ExcludedTag"
+
+    def setUp(self):
+        self.profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "chain_all_relay_nodes": False,
+                "custom_proxies": [
+                    {
+                        "name": "Demo Exit SOCKS5",
+                        "type": "socks5",
+                        "server": "198.51.100.1",
+                        "port": 1080,
+                        "dialer-proxy": "🔀 中转节点",
+                    },
+                ],
+            },
+            "relays": {
+                "order": ["alpha", "beta", "gamma"],
+                "subscriptions": [
+                    {"name": "alpha", "emoji": "🔷", "url": "https://example.invalid/alpha"},
+                    {"name": "beta", "emoji": "🔶", "id": "relay_beta_2", "url": "https://example.invalid/beta"},
+                    {"name": "gamma", "emoji": "🟣", "url": "https://example.invalid/gamma"},
+                ],
+                "custom_proxies": [
+                    {
+                        "name": "[Manual] HK 01",
+                        "type": "ss",
+                        "server": "198.51.100.9",
+                        "port": 8388,
+                        "cipher": "aes-256-gcm",
+                        "password": "test",
+                    },
+                ],
+            },
+            "diy_groups": [
+                {
+                    "name": self.FILTER_GROUP_NAME,
+                    "type": "select",
+                    "url": GAME_PROBE_URL,
+                    "expected-status": GAME_EXPECTED_STATUS,
+                    "mount_to": GAME_GROUP_NAME,
+                    "use": ["alpha", "relay_beta_2"],
+                    "filter": self.FILTER_REGEX,
+                    "exclude-filter": self.EXCLUDE_REGEX,
+                },
+                {
+                    "name": GAME_GROUP_NAME,
+                    "type": "select",
+                    "url": GAME_PROBE_URL,
+                    "expected-status": GAME_EXPECTED_STATUS,
+                    "include_relay_nodes": True,
+                    "proxies": [
+                        "🔷 alpha",
+                        "🔶 beta",
+                        "🟣 gamma",
+                        "🔀 中转节点",
+                        "DIRECT",
+                    ],
+                    "rules": ["DST-PORT,3333"],
+                    "remote_rulesets": [GAME_RULES_URL],
+                },
+            ],
+        }
+
+    def _validate_yaml(self, cfg):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+            yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+            path = Path(f.name)
+        try:
+            self.assertTrue(validate_with_mihomo(path))
+        finally:
+            path.unlink(missing_ok=True)
+
+    @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_placeholder_subscription_nodes)
+    def test_clash_and_clash_mobile_dynamic_provider_filter_and_parent_mount(self, _mock_fetch):
+        for client_type in ("clash", "clash-mobile"):
+            with self.subTest(client=client_type):
+                cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", self.profile, client_type)
+                groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                group_names = [g["name"] for g in cfg["proxy-groups"]]
+
+                self.assertIn(self.FILTER_GROUP_NAME, groups)
+                self.assertIn(GAME_GROUP_NAME, groups)
+                # 挂载子组紧跟父组落位，且不污染常规中转与无关业务组
+                self.assertEqual(
+                    group_names.index(self.FILTER_GROUP_NAME),
+                    group_names.index(GAME_GROUP_NAME) + 1,
+                )
+                for unrelated in ("🔀 中转节点", "🤖 OpenAI", "🍎 Apple", "🎮 Steam"):
+                    self.assertNotIn(self.FILTER_GROUP_NAME, groups[unrelated].get("proxies", []))
+
+                game = groups[GAME_GROUP_NAME]
+                self.assertEqual(game["proxies"][0], self.FILTER_GROUP_NAME)
+                self.assertEqual(
+                    game["proxies"][1:6],
+                    ["🔷 alpha", "🔶 beta", "🟣 gamma", "🔀 中转节点", "DIRECT"],
+                )
+                self.assertIn("[Manual] HK 01", game["proxies"])
+                self.assertEqual(game["use"], ["alpha_1", "relay_beta_2", "gamma_3"])
+
+                flt_grp = groups[self.FILTER_GROUP_NAME]
+                self.assertEqual(flt_grp["use"], ["alpha_1", "relay_beta_2"])
+                self.assertNotIn("gamma_3", flt_grp["use"])
+                self.assertEqual(flt_grp["filter"], self.FILTER_REGEX)
+                self.assertEqual(flt_grp["exclude-filter"], self.EXCLUDE_REGEX)
+                self.assertNotIn("proxies", flt_grp)
+                self.assertEqual(flt_grp["url"], GAME_PROBE_URL)
+                self.assertEqual(flt_grp["expected-status"], GAME_EXPECTED_STATUS)
+
+                # 原有游戏规则集与端口规则保持不变
+                self.assertIn(f"RULE-SET,claude-citadel-diy-Game-1,{GAME_GROUP_NAME}", cfg["rules"])
+                self.assertIn(f"DST-PORT,3333,{GAME_GROUP_NAME}", cfg["rules"])
+                self._validate_yaml(cfg)
+
+    @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_placeholder_subscription_nodes)
+    def test_provider_name_resolution_survives_order_rebalance(self, _mock_fetch):
+        profile = copy.deepcopy(self.profile)
+        profile["relays"]["order"] = ["gamma", "beta", "alpha"]
+        cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile, "clash")
+        groups = {g["name"]: g for g in cfg["proxy-groups"]}
+        # alpha 移到第 3 位变成 alpha_3，按订阅名引用仍自动对齐当前 provider ID
+        self.assertEqual(groups[self.FILTER_GROUP_NAME]["use"], ["alpha_3", "relay_beta_2"])
+        self._validate_yaml(cfg)
+
+    @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_placeholder_subscription_nodes)
+    def test_stash_inlined_and_non_inlined_compatibility(self, _mock_fetch):
+        # 1. Stash 内联模式：按 filter + exclude-filter 精确静态展开 3 个节点，不依赖 Stash 的 exclude-filter
+        ctx = prepare_runtime_context(self.profile, fetch_subs=True, inline_subs=True)
+        stash_inlined = build_clash_stash(TEMPLATES_DIR / "stash.yaml", self.profile, "stash", runtime_ctx=ctx)
+        groups = {g["name"]: g for g in stash_inlined["proxy-groups"]}
+        flt_grp = groups[self.FILTER_GROUP_NAME]
+        self.assertEqual(
+            flt_grp["proxies"],
+            [
+                "[alpha] JP Standard 01",
+                "[alpha] SG Standard 02",
+                "[beta] [Region US] Direct 1",
+            ],
+        )
+        self.assertNotIn("use", flt_grp)
+        self.assertNotIn("filter", flt_grp)
+        self.assertNotIn("exclude-filter", flt_grp)
+        self.assertEqual(groups[GAME_GROUP_NAME]["proxies"][0], self.FILTER_GROUP_NAME)
+        self._validate_yaml(stash_inlined)
+
+        # 2. Stash 未内联模式：回退到 use + filter + exclude-filter 且仍通过 mihomo -t
+        stash_remote = build_clash_stash(TEMPLATES_DIR / "stash.yaml", self.profile, "stash")
+        groups_remote = {g["name"]: g for g in stash_remote["proxy-groups"]}
+        flt_remote = groups_remote[self.FILTER_GROUP_NAME]
+        self.assertEqual(flt_remote["use"], ["alpha_1", "relay_beta_2"])
+        self.assertEqual(flt_remote["filter"], self.FILTER_REGEX)
+        self.assertEqual(flt_remote["exclude-filter"], self.EXCLUDE_REGEX)
+        self._validate_yaml(stash_remote)
+
+    @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_placeholder_subscription_nodes)
+    def test_ini_clients_loon_inlined_and_non_inlined_skip(self, _mock_fetch):
+        ctx = prepare_runtime_context(self.profile, fetch_subs=True, inline_subs=True)
+        loon_out = build_ini_based_client(TEMPLATES_DIR / "loon.conf", self.profile, "loon", runtime_ctx=ctx)
+        flt_line = next(line for line in loon_out.splitlines() if line.startswith(f"{self.FILTER_GROUP_NAME} = select,"))
+        self.assertIn("[alpha] JP Standard 01", flt_line)
+        self.assertIn("[alpha] SG Standard 02", flt_line)
+        self.assertIn("[beta] [Region US] Direct 1", flt_line)
+        self.assertNotIn("ExcludedTag", flt_line)
+        self.assertNotIn("Direct 2", flt_line)
+        game_line = next(line for line in loon_out.splitlines() if line.startswith(f"{GAME_GROUP_NAME} = select,"))
+        self.assertTrue(game_line.startswith(f"{GAME_GROUP_NAME} = select, {self.FILTER_GROUP_NAME},"))
+
+        # 非内联 INI 端跳过空的远端过滤组，且不在父组留下悬空引用
+        for client, tpl in (("surge", "surge.conf"), ("shadowrocket", "shadowrocket.conf"), ("qx", "qx.conf")):
+            with self.subTest(client=client):
+                out = build_ini_based_client(TEMPLATES_DIR / tpl, self.profile, client)
+                self.assertNotIn(self.FILTER_GROUP_NAME, out)
+
+    def test_re2_validation_rejects_unsupported_assertions_and_accepts_valid_re2(self):
+        for bad in (
+            r"^(?!.*ExcludedTag).*$",
+            r"(?=.*alpha)node",
+            r"(?<=prefix)node",
+            r"(?<!prefix)node",
+            r"(?>atomic)",
+            r"(alpha)\1",
+            r"[unclosed",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    validate_re2_regex(bad, "filter", "DemoGroup")
+
+        for good in (
+            r"(?i)alpha|beta",
+            r"(?:foo|bar)",
+            r"(?P<tag>alpha)",
+            r"(^\[alpha\] |\[Region US\] Direct 1$)",
+            r"\(\?!literal\)",
+            r"[(?!)]",
+        ):
+            with self.subTest(good=good):
+                self.assertEqual(validate_re2_regex(good, "filter", "DemoGroup"), good)
+
+        bad_profile = copy.deepcopy(self.profile)
+        bad_profile["diy_groups"][0]["filter"] = r"^(?!.*ExcludedTag).*$"
+        with self.assertRaises(ValueError):
+            build_clash_stash(TEMPLATES_DIR / "clash.yaml", bad_profile, "clash")
+
+        bad_exc_profile = copy.deepcopy(self.profile)
+        bad_exc_profile["diy_groups"][0]["exclude-filter"] = r"(?<=bad)tag"
+        with self.assertRaises(ValueError):
+            build_clash_stash(TEMPLATES_DIR / "clash.yaml", bad_exc_profile, "clash")
+
+    @mock.patch("build.fetch_subscription_nodes", side_effect=_fake_placeholder_subscription_nodes)
+    def test_aliases_and_multiple_mounted_subgroups_preserve_order(self, _mock_fetch):
+        profile = copy.deepcopy(self.profile)
+        profile["diy_groups"] = [
+            {
+                "name": "✅ Pool A",
+                "type": "select",
+                "parent_group": GAME_GROUP_NAME,
+                "providers": ["alpha"],
+                "filter": r"^\[alpha\] ",
+                "exclude_filter": "ExcludedTag",
+            },
+            {
+                "name": "⚡ Pool B Auto",
+                "type": "url-test",
+                "parent_groups": [GAME_GROUP_NAME],
+                "providers": ["relay_beta_2"],
+                "filter": r"Direct 1$",
+                "lazy": True,
+            },
+            profile["diy_groups"][1],
+        ]
+        cfg = build_clash_stash(TEMPLATES_DIR / "clash.yaml", profile, "clash")
+        groups = {g["name"]: g for g in cfg["proxy-groups"]}
+        self.assertEqual(groups[GAME_GROUP_NAME]["proxies"][:2], ["✅ Pool A", "⚡ Pool B Auto"])
+        self.assertEqual(groups["✅ Pool A"]["use"], ["alpha_1"])
+        self.assertEqual(groups["✅ Pool A"]["exclude-filter"], "ExcludedTag")
+        self.assertEqual(groups["⚡ Pool B Auto"]["use"], ["relay_beta_2"])
+        self.assertTrue(groups["⚡ Pool B Auto"]["lazy"])
+        self._validate_yaml(cfg)
 
 
 if __name__ == "__main__":

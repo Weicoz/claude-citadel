@@ -400,6 +400,102 @@ def is_process_rule(raw_rule):
     return str(raw_rule or "").strip().upper().startswith(_PROCESS_RULE_PREFIXES)
 
 
+def _normalize_str_list(raw):
+    """将字符串或列表归一化为保序去重的非空字符串列表。"""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw) if isinstance(raw, (list, tuple)) else []
+    result = []
+    seen = set()
+    for item in items:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result
+
+
+def validate_re2_regex(pattern, field_name="filter", group_name=""):
+    """校验策略组正则语法合法且不包含 Go RE2 禁用的零宽断言、原子组或反向引用。"""
+    if pattern is None:
+        return ""
+    text = str(pattern).strip()
+    if not text:
+        return ""
+    label = f"策略组 {group_name} 的 {field_name}" if group_name else field_name
+    try:
+        re.compile(text)
+    except re.error as exc:
+        raise ValueError(f"{label} 正则表达式语法无效: {exc}") from exc
+
+    in_char_class = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if not in_char_class and i + 1 < n and text[i + 1] in "123456789":
+                raise ValueError(f"{label} 包含 Go RE2 不支持的反向引用语法: \\{text[i + 1]}")
+            i += 2
+            continue
+        if in_char_class:
+            if ch == "]":
+                in_char_class = False
+            i += 1
+            continue
+        if ch == "[":
+            in_char_class = True
+            i += 1
+            if i < n and text[i] == "^":
+                i += 1
+            if i < n and text[i] == "]":
+                i += 1
+            continue
+        if ch == "(" and i + 1 < n and text[i + 1] == "?":
+            rest = text[i:]
+            for forbidden in ("(?=", "(?!", "(?<=", "(?<!", "(?>"):
+                if rest.startswith(forbidden):
+                    raise ValueError(f"{label} 包含 Go RE2 不支持的语法（零宽断言/原子组）: {forbidden}")
+        i += 1
+    return text
+
+
+def _resolve_diy_providers(raw_refs, relay_sub_entries):
+    """解析 DIY 组的 use/providers 引用：支持精确 provider ID 或订阅名（抗流量重排），并区分内联与远端 provider。"""
+    by_pid = {}
+    by_name = {}
+    for entry in relay_sub_entries:
+        _idx, sub, pid, _inlined = entry
+        by_pid[pid] = entry
+        sub_name = str(sub.get("name") or "").strip()
+        if sub_name:
+            by_name.setdefault(sub_name.lower(), entry)
+            by_name.setdefault(sanitize_id(sub_name).lower(), entry)
+
+    resolved_use = []
+    seen_use = set()
+    inlined_candidates = []
+    seen_inlined = set()
+
+    for ref in raw_refs:
+        entry = by_pid.get(ref) or by_name.get(ref.lower())
+        if entry is not None:
+            _idx, _sub, pid, inlined_names = entry
+            if inlined_names is not None:
+                for node_name in inlined_names:
+                    if node_name not in seen_inlined:
+                        seen_inlined.add(node_name)
+                        inlined_candidates.append(node_name)
+            elif pid not in seen_use:
+                seen_use.add(pid)
+                resolved_use.append(pid)
+        elif ref not in seen_use:
+            seen_use.add(ref)
+            resolved_use.append(ref)
+
+    return resolved_use, inlined_candidates
+
+
 def extract_diy_groups(profile_data):
     """提取用户自定义 DIY 策略组、独立节点与专属规则。"""
     diy_groups = profile_data.get("diy_groups", []) or []
@@ -1816,10 +1912,11 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             ):
                 plain_relay_custom_names.append(name)
 
-    # 从 diy_groups 提取自定义机场/测速组与专网分流组
+    # 从 diy_groups 提取自定义机场/测速组、专网分流组与挂载式子组
     custom_auto_groups = []
     custom_select_groups = []
     custom_routing_groups = []
+    mounted_sub_groups = []
     custom_fallback_def = None
     custom_relay_def = None
 
@@ -1838,6 +1935,19 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
 
         g_type = g_def.get("type", "select")
         has_rules = any(iter_client_rules(g_def.get("rules"), client_type)) or bool(g_def.get("remote_rulesets"))
+        filter_pat = validate_re2_regex(g_def.get("filter"), "filter", g_name)
+        exclude_filter_pat = validate_re2_regex(
+            g_def.get("exclude-filter") if "exclude-filter" in g_def else g_def.get("exclude_filter"),
+            "exclude-filter",
+            g_name,
+        )
+        raw_provider_refs = _normalize_str_list(g_def.get("use"))
+        for pref in _normalize_str_list(g_def.get("providers")):
+            if pref not in raw_provider_refs:
+                raw_provider_refs.append(pref)
+        mount_targets = _normalize_str_list(
+            g_def.get("mount_to") or g_def.get("parent_group") or g_def.get("parent_groups")
+        )
 
         g_nodes = []
         for p in g_def.get("proxies", []) or []:
@@ -1847,10 +1957,24 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                 g_nodes.append(p["name"])
             elif isinstance(p, str):
                 g_nodes.append(group_rename_map.get(p, p))
-        if g_def.get("filter"):
-            pat = g_def["filter"]
+
+        resolved_use = []
+        if raw_provider_refs:
+            resolved_use, inlined_candidates = _resolve_diy_providers(raw_provider_refs, relay_sub_entries)
+            for p_name in inlined_candidates:
+                if filter_pat and not re.search(filter_pat, p_name):
+                    continue
+                if exclude_filter_pat and re.search(exclude_filter_pat, p_name):
+                    continue
+                if p_name not in g_nodes:
+                    g_nodes.append(p_name)
+        elif filter_pat or exclude_filter_pat:
             for p_name in relay_custom_names:
-                if re.search(pat, p_name) and p_name not in g_nodes:
+                if filter_pat and not re.search(filter_pat, p_name):
+                    continue
+                if exclude_filter_pat and re.search(exclude_filter_pat, p_name):
+                    continue
+                if p_name not in g_nodes:
                     g_nodes.append(p_name)
 
         grp_dict = {
@@ -1863,19 +1987,41 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             grp_dict["interval"] = g_def.get("interval", DEFAULT_PRIMARY_INTERVAL)
             grp_dict["timeout"] = g_def.get("timeout", DEFAULT_TIMEOUT)
             grp_dict["tolerance"] = g_def.get("tolerance", DEFAULT_TOLERANCE)
-            grp_dict["proxies"] = g_nodes if g_nodes else ["DIRECT"]
-            if "filter" in g_def:
-                grp_dict["filter"] = g_def["filter"]
-            custom_auto_groups.append(grp_dict)
+            if "lazy" in g_def:
+                grp_dict["lazy"] = bool(g_def["lazy"])
+            if g_nodes:
+                grp_dict["proxies"] = g_nodes
+            elif not resolved_use:
+                grp_dict["proxies"] = ["DIRECT"]
+            if resolved_use:
+                grp_dict["use"] = resolved_use
+            if filter_pat and (resolved_use or not raw_provider_refs):
+                grp_dict["filter"] = filter_pat
+            if exclude_filter_pat and resolved_use:
+                grp_dict["exclude-filter"] = exclude_filter_pat
+            if mount_targets:
+                mounted_sub_groups.append((grp_dict, mount_targets))
+            else:
+                custom_auto_groups.append(grp_dict)
         elif not has_rules:
             if g_def.get("url"):
                 grp_dict["url"] = str(g_def["url"])
             if g_def.get("expected-status") is not None and str(g_def["expected-status"]).strip():
                 grp_dict["expected-status"] = str(g_def["expected-status"]).strip()
-            grp_dict["proxies"] = g_nodes if g_nodes else ["DIRECT"]
-            if "filter" in g_def:
-                grp_dict["filter"] = g_def["filter"]
-            custom_select_groups.append(grp_dict)
+            if g_nodes:
+                grp_dict["proxies"] = g_nodes
+            elif not resolved_use:
+                grp_dict["proxies"] = ["DIRECT"]
+            if resolved_use:
+                grp_dict["use"] = resolved_use
+            if filter_pat and (resolved_use or not raw_provider_refs):
+                grp_dict["filter"] = filter_pat
+            if exclude_filter_pat and resolved_use:
+                grp_dict["exclude-filter"] = exclude_filter_pat
+            if mount_targets:
+                mounted_sub_groups.append((grp_dict, mount_targets))
+            else:
+                custom_select_groups.append(grp_dict)
         else:
             if g_def.get("url"):
                 grp_dict["url"] = str(g_def["url"])
@@ -1899,20 +2045,26 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                 proxies_list = base_nodes + ["DIRECT"] if base_nodes else ["DIRECT"]
             grp_dict["proxies"] = proxies_list
 
-            raw_use = g_def.get("use")
-            use_providers = [raw_use] if isinstance(raw_use, str) else list(raw_use or [])
+            use_providers = list(resolved_use)
             if include_relays:
                 for pid in relay_provider_ids:
                     if pid not in use_providers:
                         use_providers.append(pid)
             if use_providers:
                 grp_dict["use"] = use_providers
+                if filter_pat:
+                    grp_dict["filter"] = filter_pat
+                if exclude_filter_pat:
+                    grp_dict["exclude-filter"] = exclude_filter_pat
 
             if not include_relays:
                 for key in ("include-all", "include-all-proxies", "include-all-providers"):
                     if key in g_def:
                         grp_dict[key] = g_def[key]
-            custom_routing_groups.append(grp_dict)
+            if mount_targets:
+                mounted_sub_groups.append((grp_dict, mount_targets))
+            else:
+                custom_routing_groups.append(grp_dict)
 
     relay_proxies_summary = ["⚡ 自动择优", "🛟 Fallback"]
     provider_entries = []
@@ -2099,6 +2251,42 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                 members.remove("DIRECT")
                 members.append("DIRECT")
             g["proxies"] = members
+
+    # 将声明了 mount_to / parent_group 的子组自动前置挂载到目标父组 proxies 前列，并紧随首个父组落位
+    if mounted_sub_groups:
+        parent_prepends = {}
+        parent_attachments = {}
+        orphan_mounted = []
+        existing_group_names = {g.get("name") for g in new_groups}
+
+        for sub_grp, targets in mounted_sub_groups:
+            sub_name = sub_grp["name"]
+            first_parent = None
+            for raw_parent in targets:
+                p_name = group_rename_map.get(raw_parent, raw_parent)
+                if p_name in existing_group_names:
+                    parent_prepends.setdefault(p_name, [])
+                    if sub_name not in parent_prepends[p_name]:
+                        parent_prepends[p_name].append(sub_name)
+                    if first_parent is None:
+                        first_parent = p_name
+            if first_parent is not None:
+                parent_attachments.setdefault(first_parent, []).append(sub_grp)
+            else:
+                orphan_mounted.append(sub_grp)
+
+        rebuilt_groups = []
+        for g in new_groups:
+            g_name = g.get("name")
+            if g_name in parent_prepends:
+                prepends = parent_prepends[g_name]
+                existing_proxies = [p for p in (g.get("proxies") or []) if p not in prepends]
+                g["proxies"] = list(prepends) + existing_proxies
+            rebuilt_groups.append(g)
+            if g_name in parent_attachments:
+                rebuilt_groups.extend(parent_attachments[g_name])
+        rebuilt_groups.extend(orphan_mounted)
+        new_groups = rebuilt_groups
 
     # 保证每个策略组都合法，无空 use 或空 proxies 导致内核崩溃
     for g in new_groups:
@@ -2495,11 +2683,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
     loon_auto_refs = []
     loon_airport_group_lines = []
     loon_inlined_all_nodes = []
+    loon_sub_nodes_map = {}
     if client_type == "loon":
         for i, s in enumerate(relay_subs, 1):
             if not isinstance(s, dict) or not s.get("url"):
                 continue
             s_name = str(s.get("name") or f"sub_{i}")
+            pid = resolve_subscription_pid(s, i)
             emoji = s.get("emoji", "✈️")
             excluded = is_excluded_from_auto(s_name, auto_exclude)
             inlined_nodes = []
@@ -2520,6 +2710,9 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                         loon_inlined_all_nodes.append(safe_name)
 
             if inlined_nodes:
+                loon_sub_nodes_map[pid] = list(inlined_nodes)
+                loon_sub_nodes_map[s_name.lower()] = list(inlined_nodes)
+                loon_sub_nodes_map[sanitize_id(s_name).lower()] = list(inlined_nodes)
                 opt_name = f"⚡ {s_name} 自动择优"
                 base_select = f"{emoji} {s_name}"
                 select_name = group_rename_map.get(base_select, base_select)
@@ -2663,6 +2856,7 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                 elif client_type == "qx":
                     content = content.replace("fallback=🛟 Fallback, server-tag-regex=.*,", f"fallback=🛟 Fallback, {', '.join(fb_nodes)},")
 
+        ini_mounted_prepends = {}
         for g_def in diy_groups:
             if not proxy_matches_client(g_def, client_type):
                 continue
@@ -2671,6 +2865,20 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                 continue
             g_type = g_def.get("type", "select")
             has_rules = any(iter_client_rules(g_def.get("rules"), client_type)) or bool(g_def.get("remote_rulesets"))
+            filter_pat = validate_re2_regex(g_def.get("filter"), "filter", g_name)
+            exclude_filter_pat = validate_re2_regex(
+                g_def.get("exclude-filter") if "exclude-filter" in g_def else g_def.get("exclude_filter"),
+                "exclude-filter",
+                g_name,
+            )
+            raw_provider_refs = _normalize_str_list(g_def.get("use"))
+            for pref in _normalize_str_list(g_def.get("providers")):
+                if pref not in raw_provider_refs:
+                    raw_provider_refs.append(pref)
+            mount_targets = _normalize_str_list(
+                g_def.get("mount_to") or g_def.get("parent_group") or g_def.get("parent_groups")
+            )
+
             g_nodes = []
             for p in g_def.get("proxies", []) or []:
                 if not proxy_matches_client(p, client_type):
@@ -2683,14 +2891,29 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                     g_nodes.append(p["name"])
                 elif isinstance(p, str):
                     g_nodes.append(group_rename_map.get(p, p))
-            if g_def.get("filter"):
-                pat = g_def["filter"]
+
+            if raw_provider_refs:
+                if client_type == "loon" and loon_sub_nodes_map:
+                    for ref in raw_provider_refs:
+                        candidates = loon_sub_nodes_map.get(ref) or loon_sub_nodes_map.get(ref.lower()) or []
+                        for p_name in candidates:
+                            if filter_pat and not re.search(filter_pat, p_name):
+                                continue
+                            if exclude_filter_pat and re.search(exclude_filter_pat, p_name):
+                                continue
+                            if p_name not in g_nodes:
+                                g_nodes.append(p_name)
+            elif filter_pat or exclude_filter_pat:
                 for p_name in relay_names:
-                    if re.search(pat, p_name) and p_name not in g_nodes:
+                    if filter_pat and not re.search(filter_pat, p_name):
+                        continue
+                    if exclude_filter_pat and re.search(exclude_filter_pat, p_name):
+                        continue
+                    if p_name not in g_nodes:
                         g_nodes.append(p_name)
 
-            if g_def.get("filter") and not g_nodes and not has_rules:
-                # 全部过滤命中的节点均为 INI 不支持协议（如 AnyTLS）时跳过，避免生成退化为 DIRECT 的空策略组
+            if (filter_pat or raw_provider_refs) and not g_nodes and not has_rules:
+                # 全部过滤命中的节点均为 INI 不支持协议或未内联远端订阅时跳过，避免生成退化为 DIRECT 的空策略组
                 continue
 
             if has_rules and "DIRECT" not in g_nodes:
@@ -2722,6 +2945,29 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                     target_str = ", ".join(qx_nodes)
                     diy_line = f"static={g_name}, {target_str}, img-url=https://raw.githubusercontent.com/Koolson/Qure/master/IconSet/Color/Round_Robin.png"
                 content = content.replace("static=🔗 直连改道", f"{diy_line}\nstatic=🔗 直连改道")
+
+            for raw_parent in mount_targets:
+                p_name = group_rename_map.get(raw_parent, raw_parent)
+                ini_mounted_prepends.setdefault(p_name, [])
+                if g_name not in ini_mounted_prepends[p_name]:
+                    ini_mounted_prepends[p_name].append(g_name)
+
+        if ini_mounted_prepends:
+            for p_name, prepends in ini_mounted_prepends.items():
+                if client_type in ["surge", "shadowrocket", "loon"]:
+                    pat = re.compile(rf"^({re.escape(p_name)}\s*=\s*(?:select|url-test|fallback)\s*,\s*)(.*)$", re.MULTILINE)
+                else:
+                    pat = re.compile(rf"^((?:static|url-latency-benchmark|fallback)={re.escape(p_name)}\s*,\s*)(.*)$", re.MULTILINE)
+
+                def _prepend_ini_members(match, _prepends=prepends):
+                    head, rest = match.group(1), match.group(2)
+                    existing = [seg.strip() for seg in rest.split(",")]
+                    to_add = [item for item in _prepends if item not in existing]
+                    if not to_add:
+                        return match.group(0)
+                    return f"{head}{', '.join(to_add)}, {rest}"
+
+                content = pat.sub(_prepend_ini_members, content, count=1)
 
     # 5. 注入自定义分流规则 (Direct / Relay / Claude Exit)
     injected_rules = []

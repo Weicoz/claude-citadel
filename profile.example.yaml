@@ -169,7 +169,18 @@ diy_groups: []
   #   type: select
   #   filter: "(?i)Amy"
   #
-  # - name: "🛟 Fallback" # 第五个示例：自定义故障转移 (Fallback) 顺序与置顶规则
+  # - name: "✅ 精选可用节点" # 第五个示例：跨订阅动态过滤子组并自动挂载到父组前列
+  #   type: select # 支持 select / url-test / fallback
+  #   mount_to: "🎮 专项分组" # 自动插到目标父组 proxies 首位，且不污染常规中转/业务组
+  #   use: # 支持填写订阅名（抗流量重排）或固定 provider id（别名为 providers）
+  #     - "示例机场A"
+  #     - "relay_demo_3"
+  #   filter: "(^\\[示例机场A\\] |\\[Region US\\] Direct 1$)" # 仅支持 Go RE2 正则，严禁 (?!) 等零宽断言
+  #   exclude-filter: "维护中|高倍率" # RE2 排除正则（别名为 exclude_filter）
+  #   url: "http://cp.cloudflare.com/generate_204"
+  #   expected-status: "204"
+  #
+  # - name: "🛟 Fallback" # 第六个示例：自定义故障转移 (Fallback) 顺序与置顶规则
   #   type: fallback
   #   url: "http://cp.cloudflare.com/generate_204"
   #   expected-status: "204"
