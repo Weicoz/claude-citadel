@@ -1448,14 +1448,28 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         and (bool(ctx.get("inline_subs")) or bool(claude_cfg.get("chain_all_relay_nodes")))
     )
     # 网络层覆盖：TUN 排除地址与 fake-ip 白名单由 profile 提供，避免把私有地址写进仓库
+    def _dedup_cidrs(items):
+        seen = set()
+        result = []
+        for item in items or []:
+            cidr = str(item or "").strip()
+            if cidr and cidr not in seen:
+                seen.add(cidr)
+                result.append(cidr)
+        return result
+
     net_cfg = profile_data.get("network", {}) or {}
-    base_excludes = list(net_cfg.get("tun_exclude_address") or [])
+    base_excludes = _dedup_cidrs(net_cfg.get("tun_exclude_address"))
     by_client = net_cfg.get("tun_exclude_address_by_client")
     if isinstance(by_client, dict) and client_type in by_client:
-        config.setdefault("tun", {})["route-exclude-address"] = list(by_client[client_type] or [])
-    elif net_cfg.get("tun_exclude_address"):
+        config.setdefault("tun", {})["route-exclude-address"] = _dedup_cidrs(by_client[client_type])
+    elif base_excludes:
         if client_type in ("stash", "clash-mobile") and net_cfg.get("mobile_tun_exclude_remove"):
-            remove_set = set(net_cfg.get("mobile_tun_exclude_remove") or [])
+            remove_set = {
+                str(cidr or "").strip()
+                for cidr in (net_cfg.get("mobile_tun_exclude_remove") or [])
+                if str(cidr or "").strip()
+            }
             excludes = [cidr for cidr in base_excludes if cidr not in remove_set]
         else:
             excludes = base_excludes

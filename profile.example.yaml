@@ -217,3 +217,35 @@ custom_rules:
       # - "https://gist.githubusercontent.com/username/gist_id/raw/my_claude_rule.yml"
     rules:
       - "DOMAIN-SUFFIX,my-anthropic-mirror.com"
+
+# ------------------------------------------------------------------------------
+# 5. 网络层覆盖 (network)：TUN 路由排除、移动端隔离与 Fake-IP 白名单 (可选)
+# 严禁将个人服务器公网 IP 或家庭动态 IP 提交到公开仓库，全部在此私有配置中维护。
+# ------------------------------------------------------------------------------
+# network:
+#   # 桌面 Clash/Mihomo 的 tun.route-exclude-address（仅填固定静态中继 IP 与本机原生组网网段）
+#   # 注意：
+#   # 1. 家庭宽带动态公网 IP 请勿硬编码在此处，应改为 DDNS 域名 + fake_ip_filter_extra + direct 规则。
+#   # 2. Bettbox 桌面端会用客户端 UI 中的「绕过私有网络」列表覆写此字段，详见 README.md。
+#   tun_exclude_address:
+#     - "198.51.100.10/32"   # 固定组网中继服务器 1（建议同步加入 custom_rules.direct.rules）
+#     - "203.0.113.20/32"    # 固定组网中继服务器 2（建议同步加入 custom_rules.direct.rules）
+#     - "100.64.0.0/10"      # Tailscale CGNAT 网段（桌面端由原生 Tailscale 接管）
+#     - "10.144.144.0/24"    # EasyTier 组网网段 1
+#     - "10.155.155.0/24"    # EasyTier 组网网段 2
+#
+#   # 移动端（clash-mobile / stash）从 tun_exclude_address 自动剔除的网段：
+#   # 手机端受单 VPN 限制，靠内置 EasyTier WG / Tailscale 节点接管这些虚拟网段，绝不可排除出 TUN。
+#   mobile_tun_exclude_remove:
+#     - "10.144.144.0/24"
+#     - "100.64.0.0/10"
+#
+#   # 若需按客户端完全独立指定排除列表，可使用 tun_exclude_address_by_client:
+#   # tun_exclude_address_by_client:
+#   #   clash: ["198.51.100.10/32", "100.64.0.0/10"]
+#   #   clash-mobile: ["198.51.100.10/32"]
+#
+#   # Fake-IP 白名单扩展（如 DDNS 域名、STUN/TURN 服务器域名）
+#   fake_ip_filter_extra:
+#     - "home-ddns.example.com"
+#     - "stun.easytier.cn"

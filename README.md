@@ -414,6 +414,42 @@ Shadowrocket 的加固参数已写入 `shadowrocket.conf` 的 `[General]` 段（
 > [!IMPORTANT]
 > UDP 转发能否生效取决于节点本身是否支持 UDP。节点不支持时，UDP 流量会回退直连，STUN 类探测仍会看到真实出口 IP。
 
+### 8. Bettbox 客户端 TUN 绕行与防回退配置
+
+在 macOS / Windows 桌面端使用 **Bettbox**（基于 Mihomo 的 Flutter 客户端）时，刷新订阅、热重载或重启后，实时内核中的 `tun.route-exclude-address` 会回退为 8 条默认私网 CIDRs（即使订阅 YAML 中已配置自定义 `route-exclude-address`）。原因与防回退策略如下：
+
+#### 1) 回退根因与配置优先级（源码级行为）
+- **订阅层 `tun:` 会被无条件覆写**：Bettbox 每次加载、刷新或热重载订阅时，客户端通过 `buildPatchParams()` 构造完整 `general.tun` 并在内核 `applyPatch()` 中直接覆盖订阅 YAML 里的整个 `tun:` 段（包括 `route-exclude-address`、`endpoint-independent-nat`、`strict-route`、`mtu` 等）。
+- **`overrideTunnel` 与 TUN 无关**：`config.json` 中的 `overrideTunnel` 仅控制端口转发隧道列表（`tunnels: []`），不会阻止客户端覆写 `tun:`。
+- **真正决定桌面端 `route-exclude-address` 的唯一入口**：`patchClashConfig.tun.route-exclude-address` 在桌面端会被 `TunExt.getRealTun()` 忽略；最终值完全由 `networkProps.bypassPrivateRoute` 与 `networkProps.bypassPrivateRouteAddress` 决定：
+  - `networkProps.bypassPrivateRoute = true` 且 `networkProps.bypassPrivateRouteAddress = []`（空数组）：回退为内置 8 条默认私网 CIDRs（`127.0.0.0/8`、`::1/128`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`169.254.0.0/16`、`fd00::/8`、`fe80::/10`）。
+  - `networkProps.bypassPrivateRoute = false`：直接下发 `[]`，同样清空订阅中的排除地址。
+- **运行期手改 `config.json` 会被冲掉**：Bettbox 启动时将 `config.json` 载入内存状态；运行期间外部直接改写磁盘 `config.json` 不会同步回内存，下次任意 UI 操作或防抖保存都会用内存旧值覆写磁盘。同样，临时调用 `PATCH /configs` 或手改 `profiles/*.yaml` 也会在刷新/重启后失效。
+
+#### 2) 桌面端（macOS / Windows）必须在 Bettbox UI 持久化的项目
+修改前请直接在 **Bettbox 客户端 UI → 配置 → 网络** 中操作（或彻底退出 Bettbox UI 与 `BettboxCore` 进程后再改 `config.json` 并重启）：
+
+| UI 配置项 | 对应字段 | 推荐持久化值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **绕过私有网络（开关）** | `networkProps.bypassPrivateRoute` | **开启** | 保持开启，避免局域网与默认私网进入 TUN |
+| **绕过私有网络 → 右侧齿轮（地址列表）** | `networkProps.bypassPrivateRouteAddress` | **保留默认 8 条私网 CIDRs + 追加固定绕行地址** | 追加 Tailscale `100.64.0.0/10` 及私有 `profile.yaml` 中维护的固定中继服务器公网 `/32`；注：`10.0.0.0/8` 已覆盖 `10.144.144.0/24`、`10.155.155.0/24` 等 EasyTier 虚拟网段 |
+| **独立端点 NAT** | `patchClashConfig.tun.endpoint-independent-nat` | **开启** | 防止客户端默认的 `false` 覆写订阅中的 `true`，保障 EasyTier / 远程串流 UDP P2P 打洞为全锥型 NAT |
+| **严格路由（Windows / Linux）** | `patchClashConfig.tun.strict-route` | 按需开启 | 桌面端 Windows / Linux 可在 UI 持久化；macOS 保持默认即可 |
+| **IPv6** | `patchClashConfig.ipv6` | **关闭（勿改）** | 与订阅模板保持一致，避免双栈泄露 |
+
+#### 3) Android 端 Bettbox 关键差异（切勿照搬桌面列表）
+> [!CAUTION]
+> 在 **Android 端**，`networkProps.bypassPrivateRouteAddress` 写入的是 `tun.routeAddress`（**包含路由白名单**，即非私网补集），而不是桌面端的 `route-exclude-address`。**绝对不要把桌面端排除地址直接填入 Android 端「绕过私有网络」列表**，否则会导致绝大多数公网流量无法进入 TUN。
+
+- Android 端消费 `claude-citadel-clash-mobile.yaml`，由 `profile.yaml` 的 `network.mobile_tun_exclude_remove` 自动剔除 `10.144.144.0/24` 与 `100.64.0.0/10`，通过内置 `EasyTier WG` / `Tailscale` 节点访问私网；如本机另开 EasyTier App，请在 Bettbox 的分应用代理黑名单中排除该 App。
+
+#### 4) 动态公网 IP（家庭宽带 / UPnP 节点）处理原则
+- **严禁**将家庭动态公网 IP 写入公开仓库，也**不建议**静态硬编码到私有 `profile.yaml` 的 `tun_exclude_address`（运营商重拨后即失效，且桌面端 Bettbox 会忽略订阅层 `route-exclude-address`）。
+- **推荐组合方案**：
+  1. 为动态公网宿主配置 **DDNS 域名**，并将该域名加入私有 `profile.yaml` 的 `network.fake_ip_filter_extra`、`network.nameserver_policy_extra`（国内 DoH）与 `custom_rules.direct.rules`（`DOMAIN,<ddns>,DIRECT`）；
+  2. 保持 EasyTier 进程规则（`PROCESS-NAME,easytier-core,DIRECT` 等）置顶，并在桌面端 Bettbox UI 开启 **独立端点 NAT（`endpoint-independent-nat`）**；
+  3. 若宿主机确需对动态公网 IP 做内核态旁路，由宿主机现有的动态同步任务维护操作系统静态路由，而不要在运行期直接改写 Bettbox 的 `config.json`。
+
 ---
 
 ## 🤖 零本地环境：使用仓库专属 Skill 自动化配置云端 Action

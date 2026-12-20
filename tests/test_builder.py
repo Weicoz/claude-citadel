@@ -2151,6 +2151,109 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                 finally:
                     tmp_path.unlink(missing_ok=True)
 
+    def test_cgnat_and_tun_exclude_cross_client_compatibility(self):
+        """100.64.0.0/10 全 7 端默认直连且不抢占移动端 Tailscale；TUN 排除列表去重保序并正确隔离桌面与移动端。"""
+        profile = {
+            "network": {
+                "tun_exclude_address": [
+                    "198.51.100.10/32",
+                    "203.0.113.20/32",
+                    "198.51.100.10/32",
+                    "10.144.144.0/24",
+                    "10.155.155.0/24",
+                    "100.64.0.0/10",
+                ],
+                "mobile_tun_exclude_remove": [
+                    "10.144.144.0/24",
+                    "100.64.0.0/10",
+                ],
+            },
+            "custom_rules": {
+                "direct": {
+                    "rules": [
+                        "IP-CIDR,198.51.100.10/32,no-resolve",
+                        "IP-CIDR,203.0.113.20/32,no-resolve",
+                    ]
+                }
+            },
+            "diy_groups": [
+                {
+                    "name": "🕸️ Tailscale",
+                    "type": "select",
+                    "clients": ["clash-mobile", "stash", "loon"],
+                    "proxies": [
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-clash", "clients": ["clash-mobile"]},
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-stash", "clients": ["stash"]},
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-loon", "clients": ["loon"]},
+                    ],
+                    "rules": ["IP-CIDR,100.64.0.0/10,no-resolve"],
+                }
+            ],
+        }
+
+        # 1. 桌面 Clash：去重保序，保留固定中继 + EasyTier + Tailscale CGNAT，且 ipv6 保持关闭
+        clash = build_clash_stash(self.clash_tpl, profile, "clash")
+        self.assertEqual(
+            clash["tun"]["route-exclude-address"],
+            [
+                "198.51.100.10/32",
+                "203.0.113.20/32",
+                "10.144.144.0/24",
+                "10.155.155.0/24",
+                "100.64.0.0/10",
+            ],
+        )
+        self.assertIs(clash["ipv6"], False)
+        self.assertIn("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve", clash["rules"])
+        self.assertIn("IP-CIDR,203.0.113.20/32,DIRECT,no-resolve", clash["rules"])
+
+        # 2. 移动端 clash-mobile / stash：移除 10.144.144.0/24 与 100.64.0.0/10 排除，保留固定中继 IP
+        for client, tpl in (("clash-mobile", self.clash_tpl), ("stash", self.stash_tpl)):
+            cfg = build_clash_stash(tpl, profile, client)
+            self.assertEqual(
+                cfg["tun"]["route-exclude-address"],
+                ["198.51.100.10/32", "203.0.113.20/32", "10.155.155.0/24"],
+                f"{client} 未正确隔离移动端 TUN 排除网段",
+            )
+            self.assertIs(cfg["ipv6"], False)
+            ts_rule = "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve"
+            direct_rule = "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+            self.assertLess(cfg["rules"].index(ts_rule), cfg["rules"].index(direct_rule))
+
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                tmp_path = Path(tmp.name)
+            try:
+                self.assertTrue(validate_with_mihomo(tmp_path), f"{client} mihomo -t 校验失败")
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        # 3. INI 四端：全部具备 100.64.0.0/10 默认直连规则，且 Loon 的置顶 Tailscale 规则优先命中
+        for client, tpl in (
+            ("surge", self.surge_tpl),
+            ("loon", self.loon_tpl),
+            ("shadowrocket", self.shadowrocket_tpl),
+            ("qx", self.qx_tpl),
+        ):
+            out = build_ini_based_client(tpl, profile, client)
+            section = "[filter_local]" if client == "qx" else "[Rule]"
+            rules = out.split(section, 1)[1].splitlines()
+            expected_cgnat = (
+                "ip-cidr, 100.64.0.0/10, direct"
+                if client == "qx"
+                else "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"
+            )
+            expected_relay_direct = (
+                "ip-cidr, 203.0.113.20/32, direct"
+                if client == "qx"
+                else "IP-CIDR,203.0.113.20/32,DIRECT,no-resolve"
+            )
+            self.assertIn(expected_cgnat, rules, f"{client} 缺少 100.64.0.0/10 直连规则")
+            self.assertIn(expected_relay_direct, rules, f"{client} 缺少固定中继直连规则")
+            if client == "loon":
+                ts_rule = "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve"
+                self.assertLess(rules.index(ts_rule), rules.index(expected_cgnat))
+
 
 if __name__ == "__main__":
     unittest.main()
