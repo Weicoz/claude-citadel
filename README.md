@@ -4,6 +4,9 @@
 >
 > 节点与规则深度解耦：自主管理 1~4 家机场、Claude 独立出口与 DIY 专属通道，全自动继承权威上游规则，一键编译并发布至私有 Secret Gist，全平台免密秒级消费。
 
+> [!CAUTION]
+> **硬性协作约束**：本项目（`claude-citadel`）严禁委派给 Claude / Claude Code 执行开发、排障或配置发布，所有代理委派必须交由 Antigravity（`agy`）执行（详见 [`AGENTS.md`](AGENTS.md)）。
+
 ---
 
 ## ✨ 核心特性
