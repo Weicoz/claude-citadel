@@ -2222,41 +2222,11 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         provider_entries.extend([ag["name"], sg["name"]])
     provider_entries.extend([g["name"] for g in custom_auto_groups])
     provider_entries.extend([g["name"] for g in custom_select_groups])
-
-    # 合并策略组与静态/内联节点后按 provider_order 稳定排序：
-    # 节点仅按 provider_key 匹配来源（避免节点描述文本误撞其他来源名），策略组沿用组名子串匹配，
-    # 保证同来源内仍维持「策略组 → 节点」顺序，且不让后置来源的策略组越权排到前置来源的静态节点前面。
-    summary_items = []
-    seen_summary = set(relay_proxies_summary)
-    for name in provider_entries:
-        if name not in seen_summary:
-            seen_summary.add(name)
-            summary_items.append((name, False))
-    for name in stash_all_inlined_nodes:
-        if name not in seen_summary:
-            seen_summary.add(name)
-            summary_items.append((name, True))
-    for name in relay_custom_names:
-        if name not in seen_summary:
-            seen_summary.add(name)
-            summary_items.append((name, True))
-
-    if provider_order:
-        order_rank = {src: idx for idx, src in enumerate(provider_order)}
-
-        def _summary_rank(item):
-            name, is_node = item
-            if is_node:
-                return order_rank.get(provider_key(name), len(provider_order))
-            text = str(name).lower()
-            for idx, src in enumerate(provider_order):
-                if src and src in text:
-                    return idx
-            return len(provider_order)
-
-        summary_items.sort(key=_summary_rank)
-
-    relay_proxies_summary.extend(name for name, _ in summary_items)
+    relay_proxies_summary.extend(sort_groups_by_provider(provider_entries, provider_order))
+    for n in stash_all_inlined_nodes:
+        if n not in relay_proxies_summary:
+            relay_proxies_summary.append(n)
+    relay_proxies_summary.extend(relay_custom_names)
 
     auto_custom_names = list(stash_auto_inlined_nodes) + [
         name for name in relay_custom_names
