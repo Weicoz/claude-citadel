@@ -1597,7 +1597,7 @@ def _resolve_runtime_ctx(profile_data, runtime_ctx=None):
     }
 
 
-def build_chain_pool(relays_cfg, provider_order=None):
+def build_chain_pool(relays_cfg, provider_order=None, client_type=None):
     """前置节点池：具名节点直接用原名，订阅节点内联为隐藏静态节点。
 
     返回 [(展示名, 节点字典, 是否订阅节点)]，展示名与运行时节点名保持一致（订阅前缀 + 原始节点名）。
@@ -1605,7 +1605,11 @@ def build_chain_pool(relays_cfg, provider_order=None):
     pool, seen = [], set()
 
     for p in relays_cfg.get("custom_proxies") or []:
-        if isinstance(p, dict) and p.get("name") and p["name"] not in seen:
+        if not (isinstance(p, dict) and p.get("name")):
+            continue
+        if client_type and not proxy_matches_client(p, client_type):
+            continue
+        if p["name"] not in seen:
             seen.add(p["name"])
             pool.append((p["name"], p, False))
 
@@ -1683,7 +1687,7 @@ def expand_chain_exits(claude_custom, pool, chain_cfg=None, auto_exclude=None):
             combo = copy.deepcopy(p)
             # 组合条目由策略组统一测速，出口自带的单点测速字段没有意义，裁掉可省约 10% 体积
             for key in ["dialer-proxy", "relay", "underlying-proxy", "underlying_proxy", "chain", "via",
-                        "benchmark-url", "benchmark-timeout"]:
+                        "benchmark-url", "benchmark-timeout", "clients"]:
                 combo.pop(key, None)
             combo["name"] = opts["names"]["combo"].format(node=display, exit=exit_name)
             combo["dialer-proxy"] = node["name"]
@@ -1801,7 +1805,10 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         config["sniffer"] = sniffer_merged
 
     use_relay_chain = claude_cfg.get("use_relay_chain", False)
-    claude_custom = claude_cfg.get("custom_proxies", []) or []
+    claude_custom = [
+        p for p in (claude_cfg.get("custom_proxies", []) or [])
+        if not isinstance(p, dict) or proxy_matches_client(p, client_type)
+    ]
     claude_subs = claude_cfg.get("subscriptions", []) or []
 
     auto_exclude = resolve_auto_exclude(relays_cfg)
@@ -1809,7 +1816,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
     # 链路组合：每个前置节点 × 每个出口展开成固定条目，选中即完整链路
     chain_hidden, chain_groups, chain_order = [], [], []
     if claude_cfg.get("chain_all_relay_nodes"):
-        chain_pool = build_chain_pool(relays_cfg, provider_order=provider_order)
+        chain_pool = build_chain_pool(relays_cfg, provider_order=provider_order, client_type=client_type)
         exit_count = len([p for p in claude_custom if isinstance(p, dict) and p.get("name")])
         claude_custom, chain_hidden, chain_groups, chain_order = expand_chain_exits(
             claude_custom, chain_pool, claude_cfg.get("chain_groups"), auto_exclude=auto_exclude)
@@ -1831,9 +1838,11 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
     # 处理 Claude 节点代理链 (支持节点级独立代理链与自定义前置中转)
     for p in claude_custom:
         if isinstance(p, dict) and "name" in p:
+            if not proxy_matches_client(p, client_type):
+                continue
             p_copy = p.copy()
             hop = resolve_node_dialer_proxy(p_copy, default_chain=use_relay_chain)
-            for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via"]:
+            for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via", "clients"]:
                 p_copy.pop(k, None)
             if hop:
                 p_copy["dialer-proxy"] = hop
@@ -1847,9 +1856,11 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
 
     for p in relay_custom:
         if isinstance(p, dict) and "name" in p:
+            if not proxy_matches_client(p, client_type):
+                continue
             p_copy = p.copy()
             hop = resolve_node_dialer_proxy(p_copy, default_chain=False)
-            for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via"]:
+            for k in ["relay", "underlying-proxy", "underlying_proxy", "chain", "via", "clients"]:
                 p_copy.pop(k, None)
             if hop:
                 p_copy["dialer-proxy"] = hop
@@ -2041,6 +2052,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
     plain_relay_custom_names = []
     for p in relay_custom:
         if isinstance(p, dict) and "name" in p:
+            if not proxy_matches_client(p, client_type):
+                continue
             name = p["name"]
             if (
                 not resolve_node_dialer_proxy(p, default_chain=False)
@@ -2231,6 +2244,13 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         "🇹🇼 台湾节点": r"(?i)台|tw|taiwan",
     }
 
+    # 轻量引用 relays.custom_proxies 中当前客户端已渲染的节点至 🇺🇸 海外出口（不重复定义、不走链路展开）
+    relay_custom_name_set = set(relay_custom_names)
+    include_relay_exits = [
+        name for name in _normalize_str_list(claude_cfg.get("include_relay_exits"))
+        if name in relay_custom_name_set
+    ]
+
     for g in groups:
         g_name = g.get("name", "")
 
@@ -2239,11 +2259,20 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             if claude_provider_ids:
                 g["use"] = claude_provider_ids
             if chain_order:
-                g["proxies"] = chain_order
-            elif claude_pool or claude_provider_ids:
-                g["proxies"] = claude_pool if claude_pool else ["⚡ 自动择优"]
+                exit_proxies = list(chain_order)
+            elif claude_pool:
+                exit_proxies = list(claude_pool)
+            elif include_relay_exits:
+                exit_proxies = []
+            elif claude_provider_ids:
+                exit_proxies = ["⚡ 自动择优"]
             else:
-                g["proxies"] = ["🇺🇸 美国节点", "🔀 中转节点", "DIRECT"]
+                exit_proxies = ["🇺🇸 美国节点", "🔀 中转节点", "DIRECT"]
+            if chain_order or claude_pool or include_relay_exits or claude_provider_ids:
+                for name in include_relay_exits:
+                    if name not in exit_proxies:
+                        exit_proxies.append(name)
+            g["proxies"] = exit_proxies
             new_groups.append(g)
             new_groups.extend(copy.deepcopy(chain_groups))
 
@@ -2752,6 +2781,8 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
     claude_chained_map = {}
 
     for p in claude_custom:
+        if not isinstance(p, dict) or not proxy_matches_client(p, client_type):
+            continue
         name = p.get("name", "Claude_Proxy")
         claude_names.append(name)
         seen_proxy_names.add(name)
@@ -2762,7 +2793,10 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
 
         proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
+    relay_rendered_by_raw = {}
     for p in relay_custom:
+        if not isinstance(p, dict) or not proxy_matches_client(p, client_type):
+            continue
         name = p.get("name", "Relay_Proxy")
         p_type = p.get("type", "ss").lower()
 
@@ -2773,11 +2807,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
                 seen_proxy_names.add(name)
+                relay_rendered_by_raw[name] = name
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "shadowrocket":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan", "snell", "wireguard", "hysteria2"]:
                 relay_names.append(name)
                 seen_proxy_names.add(name)
+                relay_rendered_by_raw[name] = name
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
         elif client_type == "loon":
             if p_type in ["ss", "shadowsocks", "socks5", "http", "vmess", "vless", "trojan", "wireguard", "hysteria2", "anytls"]:
@@ -2786,11 +2822,14 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                 if line is not None and safe_name not in seen_proxy_names:
                     relay_names.append(safe_name)
                     seen_proxy_names.add(safe_name)
+                    relay_rendered_by_raw[name] = safe_name
+                    relay_rendered_by_raw[safe_name] = safe_name
                     proxy_lines.append(line)
         elif client_type == "qx":
             if p_type in ["ss", "socks5", "http", "vmess", "trojan"]:
                 relay_names.append(name)
                 seen_proxy_names.add(name)
+                relay_rendered_by_raw[name] = name
                 proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
     diy_groups = extract_diy_groups(profile_data)
@@ -2963,9 +3002,14 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
             if sub_names:
                 content = content.replace("🔀 中转节点 = select,⚡ 自动择优,🛟 Fallback", f"🔀 中转节点 = select,{','.join(sub_names)},⚡ 自动择优,🛟 Fallback")
 
-    # 4. 插入 Claude 出口指定节点
-    if claude_names:
-        target_line = ", ".join(claude_names)
+    # 4. 插入 Claude 出口指定节点（含 include_relay_exits 轻量引用，仅纳入当前客户端实际渲染的中转节点）
+    exit_names = list(claude_names)
+    for ref_name in _normalize_str_list(claude_cfg.get("include_relay_exits")):
+        resolved = relay_rendered_by_raw.get(ref_name)
+        if resolved and resolved not in exit_names:
+            exit_names.append(resolved)
+    if exit_names:
+        target_line = ", ".join(exit_names)
         content = content.replace("🇺🇸 海外出口 = select, DIRECT", f"🇺🇸 海外出口 = select, {target_line}")
         content = content.replace("🇺🇸 海外出口 = select,DIRECT", f"🇺🇸 海外出口 = select,{target_line}")
         content = content.replace("static=🇺🇸 海外出口, direct", f"static=🇺🇸 海外出口, {target_line}")

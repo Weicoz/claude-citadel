@@ -104,6 +104,10 @@ claude_exits:
       server: 198.51.100.1
       port: 8080
 
+  # 轻量引用 relays.custom_proxies 中的直连节点进 🇺🇸 海外出口（不重复定义、不走链路展开、遵守 clients 过滤）
+  include_relay_exits:
+    - "🇺🇸 自建美西直连"
+
   # 专属订阅 (若拥有专门解锁 Claude 的专线机场订阅)
   subscriptions: []
 ```
@@ -154,7 +158,7 @@ relays:
   # 仍保留在手动中转组、地区组、📍 出口链路与专属 DIY 组中供手动点选。
   exclude_from_auto: ["Amy"]
 
-  # 手动直连中转节点 (如自建香港/日本直连 VPS)
+  # 手动直连中转节点 (如自建香港/日本直连 VPS；支持可选 clients: [...] 按客户端过滤)
   custom_proxies:
     - name: "🇯🇵 自建日本直连"
       type: ss
@@ -162,6 +166,21 @@ relays:
       port: 8388
       cipher: aes-256-gcm
       password: "password123"
+    - name: "🇺🇸 自建美西直连"
+      type: vless
+      server: 203.0.113.10
+      port: 443
+      uuid: "00000000-0000-4000-8000-000000000001"
+      network: tcp
+      tls: true
+      udp: true
+      flow: xtls-rprx-vision
+      servername: www.example.com
+      client-fingerprint: chrome
+      reality-opts:
+        public-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        short-id: "01234567"
+      clients: [clash, clash-mobile, stash, loon]
 ```
 
 ### 3. DIY 自定义策略组与专属通道 (`diy_groups`)

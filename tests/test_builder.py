@@ -2624,6 +2624,256 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertIn("host-suffix, reddit.com, 🇺🇸 海外出口", qx_out)
         self.assertIn("host-suffix, redditstatic.com, 🇺🇸 海外出口", qx_out)
 
+    def test_include_relay_exits_and_relay_custom_clients_filtering(self):
+        """relays.custom_proxies 遵守 clients 过滤，include_relay_exits 轻量引用不重复定义且不触发假链式展开。"""
+        from unittest import mock
+        import build as build_module
+
+        vless_name = "🇺🇸 自建美西直连"
+        clash_only_name = "🇯🇵 仅Clash直连"
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "chain_all_relay_nodes": True,
+                "custom_proxies": [
+                    {
+                        "name": "波特兰 SOCKS5",
+                        "type": "socks5",
+                        "server": "198.51.100.1",
+                        "port": 1080,
+                    }
+                ],
+                "include_relay_exits": [vless_name, clash_only_name, "不存在的节点"],
+            },
+            "relays": {
+                "exclude_from_auto": ["Amy"],
+                "subscriptions": [
+                    {"name": "猫咪云", "emoji": "🐱", "url": "https://sub.example.invalid/miaona"},
+                ],
+                "custom_proxies": [
+                    {
+                        "name": vless_name,
+                        "type": "vless",
+                        "server": "203.0.113.10",
+                        "port": 443,
+                        "uuid": "00000000-0000-4000-8000-000000000001",
+                        "network": "tcp",
+                        "tls": True,
+                        "udp": True,
+                        "flow": "xtls-rprx-vision",
+                        "servername": "www.example.com",
+                        "client-fingerprint": "chrome",
+                        "reality-opts": {
+                            "public-key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "short-id": "01234567",
+                        },
+                        "clients": ["clash", "clash-mobile", "stash", "loon"],
+                    },
+                    {
+                        "name": "[Amy] 🇭🇰 香港 01",
+                        "type": "ss",
+                        "server": "198.51.100.2",
+                        "port": 8388,
+                        "cipher": "aes-256-gcm",
+                        "password": "test-password",
+                    },
+                    {
+                        "name": clash_only_name,
+                        "type": "ss",
+                        "server": "198.51.100.5",
+                        "port": 8388,
+                        "cipher": "aes-256-gcm",
+                        "password": "test-password",
+                        "clients": ["clash"],
+                    },
+                ],
+            },
+            "diy_groups": [
+                {
+                    "name": "🕹️ Game",
+                    "type": "select",
+                    "include_relay_nodes": True,
+                    "proxies": ["🐱 猫咪云", "🔀 中转节点", "🇺🇸 海外出口", "DIRECT"],
+                    "rules": ["DST-PORT,3333"],
+                }
+            ],
+        }
+        fake_nodes = [
+            {"name": "香港-01", "type": "ss", "server": "198.51.100.3", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+            {"name": "日本-01", "type": "ss", "server": "198.51.100.4", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+        ]
+
+        # 1. Clash / Clash-Mobile / Stash：单一源定义、零假链式展开、全 6 组入组并通过 mihomo -t
+        with mock.patch.object(build_module, "fetch_subscription_nodes", return_value=fake_nodes):
+            for client, tpl in (
+                ("clash", self.clash_tpl),
+                ("clash-mobile", self.clash_tpl),
+                ("stash", self.stash_tpl),
+            ):
+                with self.subTest(client=client):
+                    cfg = build_clash_stash(tpl, profile, client)
+                    vless_defs = [p for p in cfg["proxies"] if p.get("name") == vless_name]
+                    self.assertEqual(len(vless_defs), 1, f"{client} 必须且仅能写入一条 VLESS 定义")
+                    self.assertNotIn("clients", vless_defs[0])
+                    self.assertNotIn("dialer-proxy", vless_defs[0])
+
+                    all_proxy_names = [p["name"] for p in cfg["proxies"]]
+                    self.assertEqual(
+                        [n for n in all_proxy_names if n.endswith(f"→ {vless_name}")],
+                        [],
+                        f"{client} 不得对 include_relay_exits 展开假链式组合",
+                    )
+
+                    groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                    for forbidden_grp in (
+                        f"⚡ {vless_name} 自动择优",
+                        f"🛟 {vless_name} Fallback",
+                        f"📍 {vless_name} 链路",
+                    ):
+                        self.assertNotIn(forbidden_grp, groups)
+
+                    # 现有 claude_exits.custom_proxies 链路组合保持完整，末尾附加轻量引用节点
+                    expected_exit = [
+                        "波特兰 SOCKS5",
+                        "⚡ 波特兰 SOCKS5 自动择优",
+                        "🛟 波特兰 SOCKS5 Fallback",
+                        "📍 波特兰 SOCKS5 链路",
+                        vless_name,
+                    ]
+                    if client == "clash":
+                        expected_exit.append(clash_only_name)
+                    self.assertEqual(groups["🇺🇸 海外出口"]["proxies"], expected_exit)
+                    self.assertNotIn("不存在的节点", groups["🇺🇸 海外出口"]["proxies"])
+                    self.assertIn(f"[猫咪云] 香港-01 → 波特兰 SOCKS5", groups["📍 波特兰 SOCKS5 链路"]["proxies"])
+
+                    # 6 大目标策略组均包含单一源 VLESS 节点
+                    for target_group in (
+                        "🇺🇸 海外出口",
+                        "🔀 中转节点",
+                        "🇺🇸 美国节点",
+                        "⚡ 自动择优",
+                        "🛟 Fallback",
+                        "🕹️ Game",
+                    ):
+                        self.assertIn(
+                            vless_name,
+                            groups[target_group].get("proxies") or [],
+                            f"{client} 的 {target_group} 缺少 {vless_name}",
+                        )
+
+                    # clients 过滤：clash-only 节点仅出现在 clash，不得泄漏或留悬空引用到 clash-mobile / stash
+                    if client == "clash":
+                        self.assertIn(clash_only_name, all_proxy_names)
+                        self.assertIn(clash_only_name, groups["🕹️ Game"]["proxies"])
+                    else:
+                        self.assertNotIn(clash_only_name, all_proxy_names)
+                        self.assertNotIn(clash_only_name, groups["🇺🇸 海外出口"]["proxies"])
+                        self.assertNotIn(clash_only_name, groups["🔀 中转节点"]["proxies"])
+                        self.assertNotIn(clash_only_name, groups["🕹️ Game"]["proxies"])
+                        self.assertNotIn(f"{clash_only_name} → 波特兰 SOCKS5", all_proxy_names)
+
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+                        yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+                        tmp_path = Path(f.name)
+                    try:
+                        self.assertTrue(validate_with_mihomo(tmp_path), f"{client} 未通过 mihomo -t 校验")
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+        # 2. Loon：渲染单条 VLESS Reality 行并同时纳入 🇺🇸 海外出口 与 🇺🇸 美国节点，不写入 [Proxy Chain]
+        loon_out = build_ini_based_client(self.loon_tpl, profile, "loon")
+        proxy_section = loon_out.split("[Proxy]\n", 1)[1].split("\n[", 1)[0]
+        vless_lines = [line for line in proxy_section.splitlines() if line.startswith(f"{vless_name} = ")]
+        self.assertEqual(len(vless_lines), 1)
+        self.assertIn("VLESS,203.0.113.10,443,", vless_lines[0])
+        self.assertIn("public-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", vless_lines[0])
+        self.assertIn("short-id=01234567", vless_lines[0])
+        self.assertIn(f"🇺🇸 海外出口 = select,波特兰 SOCKS5, {vless_name}", loon_out)
+        self.assertIn(f"🇺🇸 美国节点 = select,{vless_name}", loon_out)
+        chain_section = loon_out.split("[Proxy Chain]\n", 1)[1].split("\n[", 1)[0]
+        self.assertIn("波特兰 SOCKS5 = 🔀 中转节点", chain_section)
+        self.assertNotIn(vless_name, chain_section)
+        self.assertNotIn(clash_only_name, loon_out)
+        self.assertNotIn("不存在的节点", loon_out)
+
+        # 3. Surge / Shadowrocket / Quantumult X：遵守 clients 过滤，不渲染无效 vless 行也不留悬空引用
+        for client, tpl in (
+            ("surge", self.surge_tpl),
+            ("shadowrocket", self.shadowrocket_tpl),
+            ("qx", self.qx_tpl),
+        ):
+            with self.subTest(client=client):
+                out = build_ini_based_client(tpl, profile, client)
+                self.assertNotIn(vless_name, out, f"{client} 不应渲染或引用 {vless_name}")
+                self.assertNotIn("vless", out.lower(), f"{client} 不应渲染无效 vless 行")
+                self.assertNotIn(clash_only_name, out, f"{client} 不应包含 clash-only 节点")
+                self.assertNotIn("不存在的节点", out)
+                self.assertIn("波特兰 SOCKS5", out)
+
+    def test_include_relay_exits_without_claude_custom_proxies(self):
+        """未配置 claude_exits.custom_proxies 时，仅靠 include_relay_exits 也能独立撑起 🇺🇸 海外出口且不留悬空引用。"""
+        vless_name = "🇺🇸 自建美西直连"
+        profile = {
+            "claude_exits": {
+                "chain_all_relay_nodes": True,
+                "custom_proxies": [],
+                "include_relay_exits": [vless_name],
+            },
+            "relays": {
+                "custom_proxies": [
+                    {
+                        "name": vless_name,
+                        "type": "vless",
+                        "server": "203.0.113.10",
+                        "port": 443,
+                        "uuid": "00000000-0000-4000-8000-000000000001",
+                        "network": "tcp",
+                        "tls": True,
+                        "udp": True,
+                        "flow": "xtls-rprx-vision",
+                        "servername": "www.example.com",
+                        "client-fingerprint": "chrome",
+                        "reality-opts": {
+                            "public-key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "short-id": "01234567",
+                        },
+                        "clients": ["clash", "clash-mobile", "stash", "loon"],
+                    }
+                ]
+            },
+        }
+
+        for client, tpl in (
+            ("clash", self.clash_tpl),
+            ("clash-mobile", self.clash_tpl),
+            ("stash", self.stash_tpl),
+        ):
+            with self.subTest(client=client):
+                cfg = build_clash_stash(tpl, profile, client)
+                groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                self.assertEqual(groups["🇺🇸 海外出口"]["proxies"], [vless_name])
+                self.assertEqual(len([p for p in cfg["proxies"] if p["name"] == vless_name]), 1)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+                    yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+                    tmp_path = Path(f.name)
+                try:
+                    self.assertTrue(validate_with_mihomo(tmp_path))
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+        loon_out = build_ini_based_client(self.loon_tpl, profile, "loon")
+        self.assertIn(f"🇺🇸 海外出口 = select,{vless_name}", loon_out)
+
+        for client, tpl, expected_exit_line in (
+            ("surge", self.surge_tpl, "🇺🇸 海外出口 = select, DIRECT"),
+            ("shadowrocket", self.shadowrocket_tpl, "🇺🇸 海外出口 = select,DIRECT"),
+            ("qx", self.qx_tpl, "static=🇺🇸 海外出口, direct"),
+        ):
+            with self.subTest(client=client):
+                out = build_ini_based_client(tpl, profile, client)
+                self.assertNotIn(vless_name, out)
+                self.assertIn(expected_exit_line, out)
+
 
 if __name__ == "__main__":
     unittest.main()
