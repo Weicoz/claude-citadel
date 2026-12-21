@@ -2874,6 +2874,142 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                 self.assertNotIn(vless_name, out)
                 self.assertIn(expected_exit_line, out)
 
+    def test_diy_group_string_ref_filters_unrendered_relay_custom_and_keeps_normal_refs(self):
+        """diy_groups 字符串引用 relays.custom_proxies 时过滤未渲染悬空名、保留普通组引用，且与 use+filter 共存。"""
+        from unittest import mock
+        import build as build_module
+
+        vless_raw = "[DediOne] 🇺🇸 美国洛杉矶,直连"
+        vless_loon = build_module.sanitize_loon_name(vless_raw)
+        clash_only_name = "[ClashOnly] 🇯🇵 专属直连"
+        profile = {
+            "claude_exits": {
+                "chain_all_relay_nodes": True,
+                "custom_proxies": [
+                    {"name": "波特兰 SOCKS5", "type": "socks5", "server": "198.51.100.1", "port": 1080}
+                ],
+                "include_relay_exits": [vless_raw],
+            },
+            "relays": {
+                "inline_subscription_nodes": True,
+                "subscriptions": [
+                    {"name": "miaona", "emoji": "🐱", "url": "https://sub.example.invalid/miaona"},
+                ],
+                "custom_proxies": [
+                    {
+                        "name": vless_raw,
+                        "type": "vless",
+                        "server": "203.0.113.10",
+                        "port": 443,
+                        "uuid": "00000000-0000-4000-8000-000000000001",
+                        "network": "tcp",
+                        "tls": True,
+                        "udp": True,
+                        "flow": "xtls-rprx-vision",
+                        "servername": "www.example.com",
+                        "client-fingerprint": "chrome",
+                        "reality-opts": {
+                            "public-key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                            "short-id": "01234567",
+                        },
+                        "clients": ["clash", "clash-mobile", "stash", "loon"],
+                    },
+                    {
+                        "name": clash_only_name,
+                        "type": "ss",
+                        "server": "198.51.100.5",
+                        "port": 8388,
+                        "cipher": "aes-256-gcm",
+                        "password": "test-password",
+                        "clients": ["clash"],
+                    },
+                ],
+            },
+            "diy_groups": [
+                {
+                    "name": "🕹️ Game",
+                    "type": "select",
+                    "include_relay_nodes": True,
+                    "proxies": [vless_raw, "🔀 中转节点", "🇺🇸 海外出口", "DIRECT"],
+                    "rules": ["DST-PORT,3333"],
+                },
+                {
+                    "name": "✅ E7 可用",
+                    "type": "select",
+                    "mount_to": "🕹️ Game",
+                    "use": ["miaona"],
+                    "filter": "香港|日本",
+                    "proxies": [vless_raw, clash_only_name],
+                },
+            ],
+        }
+        fake_nodes = [
+            {"name": "🇭🇰 香港 01", "type": "ss", "server": "198.51.100.11", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+            {"name": "🇸🇬 新加坡 01", "type": "ss", "server": "198.51.100.12", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+        ]
+
+        with mock.patch.object(build_module, "fetch_subscription_nodes", return_value=fake_nodes):
+            # 1. Clash / Clash-Mobile / Stash：VLESS 位于 ✅ E7 可用 proxies 首位且与 use 过滤共存，未渲染节点不留悬空引用
+            for client, tpl in (
+                ("clash", self.clash_tpl),
+                ("clash-mobile", self.clash_tpl),
+                ("stash", self.stash_tpl),
+            ):
+                with self.subTest(client=client):
+                    cfg = build_clash_stash(tpl, profile, client)
+                    groups = {g["name"]: g for g in cfg["proxy-groups"]}
+                    e7 = groups["✅ E7 可用"]
+                    game = groups["🕹️ Game"]
+                    self.assertEqual(game["proxies"][0], "✅ E7 可用")
+                    self.assertEqual(e7["proxies"][0], vless_raw)
+
+                    if client == "clash":
+                        self.assertEqual(e7["proxies"], [vless_raw, clash_only_name])
+                        self.assertEqual(e7["use"], ["miaona_1"])
+                        self.assertEqual(e7["filter"], "香港|日本")
+                    elif client == "clash-mobile":
+                        self.assertEqual(e7["proxies"], [vless_raw])
+                        self.assertNotIn(clash_only_name, e7["proxies"])
+                        self.assertEqual(e7["use"], ["miaona_1"])
+                        self.assertEqual(e7["filter"], "香港|日本")
+                    else:
+                        # Stash 内联订阅节点：VLESS 居首，后面共存过滤命中的 [miaona] 🇭🇰 香港 01，排除未命中的新加坡与未渲染 clash-only
+                        self.assertEqual(e7["proxies"], [vless_raw, "[miaona] 🇭🇰 香港 01"])
+                        self.assertNotIn("[miaona] 🇸🇬 新加坡 01", e7["proxies"])
+                        self.assertNotIn(clash_only_name, e7["proxies"])
+
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
+                        yaml.dump(cfg, f, allow_unicode=True, sort_keys=False)
+                        tmp_path = Path(f.name)
+                    try:
+                        self.assertTrue(validate_with_mihomo(tmp_path), f"{client} 未通过 mihomo -t 校验")
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+            # 2. Loon：使用 sanitize 后的名称排在 ✅ E7 可用 首位，且共存于内联订阅过滤结果，跳过 clash-only
+            loon_out = build_ini_based_client(self.loon_tpl, profile, "loon")
+            self.assertIn(f"✅ E7 可用 = select, {vless_loon}, [miaona] 🇭🇰 香港 01", loon_out)
+            self.assertIn(f"🕹️ Game = select, ✅ E7 可用, {vless_loon}, 🔀 中转节点, 🇺🇸 海外出口, DIRECT", loon_out)
+            self.assertNotIn(clash_only_name, loon_out)
+            self.assertNotIn("[miaona] 🇸🇬 新加坡 01", loon_out.split("✅ E7 可用 =", 1)[1].splitlines()[0])
+
+            # 3. Surge / Shadowrocket / Quantumult X：不留悬空引用，且普通策略组引用（🔀 中转节点 / 🇺🇸 海外出口 / DIRECT）保持完整
+            for client, tpl in (
+                ("surge", self.surge_tpl),
+                ("shadowrocket", self.shadowrocket_tpl),
+                ("qx", self.qx_tpl),
+            ):
+                with self.subTest(client=client):
+                    out = build_ini_based_client(tpl, profile, client)
+                    self.assertNotIn(vless_raw, out)
+                    self.assertNotIn(vless_loon, out)
+                    self.assertNotIn(clash_only_name, out)
+                    self.assertNotIn("✅ E7 可用", out)
+                    if client == "qx":
+                        self.assertIn("static=🕹️ Game, 🔀 中转节点, 🇺🇸 海外出口, direct", out)
+                    else:
+                        self.assertIn("🕹️ Game = select, 🔀 中转节点, 🇺🇸 海外出口, DIRECT", out)
+
 
 if __name__ == "__main__":
     unittest.main()

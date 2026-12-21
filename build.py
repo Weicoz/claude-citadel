@@ -2048,6 +2048,12 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         airport_auto_groups.append(auto_grp)
         airport_select_groups.append(select_grp)
 
+    # 供 diy_groups / 自定义组过滤悬空字符串引用：仅过滤属于 relays.custom_proxies 但未在当前客户端渲染的节点名
+    all_relay_custom_names = {
+        p["name"] for p in relay_custom if isinstance(p, dict) and p.get("name")
+    }
+    rendered_relay_custom_names = set(relay_custom_names)
+
     # 非链路的普通静态中转节点（排除 dialer-proxy 链式节点与 🔗 隐藏节点），供 include_relay_nodes 复用
     plain_relay_custom_names = []
     for p in relay_custom:
@@ -2106,6 +2112,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             if isinstance(p, dict) and "name" in p:
                 g_nodes.append(p["name"])
             elif isinstance(p, str):
+                if p in all_relay_custom_names and p not in rendered_relay_custom_names:
+                    continue
                 g_nodes.append(group_rename_map.get(p, p))
 
         resolved_use = []
@@ -2284,6 +2292,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                         if isinstance(p, dict) and "name" in p:
                             r_proxies.append(p["name"])
                         elif isinstance(p, str):
+                            if p in all_relay_custom_names and p not in rendered_relay_custom_names:
+                                continue
                             r_proxies.append(group_rename_map.get(p, p))
                     g["proxies"] = r_proxies
                 else:
@@ -2324,6 +2334,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                         if isinstance(p, dict) and "name" in p:
                             fb_proxies.append(p["name"])
                         elif isinstance(p, str):
+                            if p in all_relay_custom_names and p not in rendered_relay_custom_names:
+                                continue
                             fb_proxies.append(group_rename_map.get(p, p))
                     g["proxies"] = fb_proxies
                 elif auto_custom_names:
@@ -2793,6 +2805,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
 
         proxy_lines.append(format_ini_proxy_line(client_type, name, p, hop=hop))
 
+    all_relay_custom_names = set()
+    for p in relay_custom:
+        if isinstance(p, dict) and p.get("name"):
+            all_relay_custom_names.add(p["name"])
+            if client_type == "loon":
+                all_relay_custom_names.add(sanitize_loon_name(p["name"]))
+
     relay_rendered_by_raw = {}
     for p in relay_custom:
         if not isinstance(p, dict) or not proxy_matches_client(p, client_type):
@@ -3028,7 +3047,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                 if isinstance(p, dict) and "name" in p:
                     fb_nodes.append(p["name"])
                 elif isinstance(p, str):
-                    fb_nodes.append(group_rename_map.get(p, p))
+                    if p in all_relay_custom_names:
+                        resolved = relay_rendered_by_raw.get(p)
+                        if not resolved:
+                            continue
+                        fb_nodes.append(resolved)
+                    else:
+                        fb_nodes.append(group_rename_map.get(p, p))
             if fb_nodes:
                 if client_type == "surge":
                     content = content.replace("🛟 Fallback = fallback, url=", f"🛟 Fallback = fallback, {', '.join(fb_nodes)}, url=")
@@ -3071,7 +3096,13 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
                 if isinstance(p, dict) and "name" in p:
                     g_nodes.append(p["name"])
                 elif isinstance(p, str):
-                    g_nodes.append(group_rename_map.get(p, p))
+                    if p in all_relay_custom_names:
+                        resolved = relay_rendered_by_raw.get(p)
+                        if not resolved:
+                            continue
+                        g_nodes.append(resolved)
+                    else:
+                        g_nodes.append(group_rename_map.get(p, p))
 
             if raw_provider_refs:
                 if client_type == "loon" and loon_sub_nodes_map:
