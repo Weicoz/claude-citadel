@@ -2446,6 +2446,184 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertEqual(provs["m_def"]["interval"], 1800)
         self.assertEqual(provs["m_cus"]["interval"], 900)
 
+    def test_quic_udp_443_blocking_and_whitelist_order(self):
+        """全 7 端必须封堵 HTTP/3 (QUIC / UDP 443) 强制回落 TCP h2，且不破坏私网/国内/Steam/Tailscale/Reddit/Cloudflare 规则。"""
+        profile = {
+            "claude_exits": {
+                "use_relay_chain": True,
+                "custom_proxies": [
+                    {
+                        "name": "🇺🇸 模拟住宅 SOCKS5",
+                        "type": "socks5",
+                        "server": "198.51.100.1",
+                        "port": 1080,
+                        "udp": False,
+                    },
+                    {
+                        "name": "🇺🇸 模拟住宅 HTTP",
+                        "type": "http",
+                        "server": "198.51.100.2",
+                        "port": 8080,
+                    },
+                ],
+            },
+            "relays": {
+                "subscriptions": [
+                    {"name": "测试机场", "emoji": "✈️", "url": "https://sub.example.invalid/sub"}
+                ],
+            },
+            "network": {
+                "sniffer": {
+                    "enable": True,
+                    "force-dns-mapping": True,
+                    "parse-pure-ip": True,
+                    "override-destination": True,
+                    "sniff": {
+                        "HTTP": {"ports": [80, "8080-8880"], "override-destination": True},
+                        "TLS": {"ports": [443, 8443]},
+                        "QUIC": {"ports": [443, 8443]},
+                    },
+                    "skip-domain": ["+.push.apple.com"],
+                },
+            },
+            "custom_rules": {
+                "direct": {"rules": ["DOMAIN-SUFFIX,corp-cn.example"]},
+            },
+            "diy_groups": [
+                {
+                    "name": "🕸️ Tailscale",
+                    "type": "select",
+                    "clients": ["clash-mobile", "stash", "loon"],
+                    "proxies": [
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-clash", "clients": ["clash-mobile"]},
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-stash", "clients": ["stash"]},
+                        {"name": "Tailscale", "type": "tailscale", "hostname": "m-loon", "clients": ["loon"]},
+                    ],
+                    "rules": ["IP-CIDR,100.64.0.0/10,no-resolve"],
+                }
+            ],
+        }
+
+        # 1. Clash / Clash-Mobile / Stash：AND,((NETWORK,UDP),(DST-PORT,443)),REJECT 且全部通过 mihomo -t
+        clash_quic_rule = "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT"
+        for client, tpl in (
+            ("clash", self.clash_tpl),
+            ("clash-mobile", self.clash_tpl),
+            ("stash", self.stash_tpl),
+        ):
+            with self.subTest(client=client):
+                cfg = build_clash_stash(tpl, profile, client)
+                rules = cfg["rules"]
+                self.assertEqual(rules.count(clash_quic_rule), 1, f"{client} 缺少或重复 QUIC 封堵规则")
+                q_idx = rules.index(clash_quic_rule)
+
+                # 白名单/私网/Tailscale CGNAT/Steam 回环/国内直连必须在 QUIC 封堵之前
+                before_quic = [
+                    "DOMAIN-SUFFIX,corp-cn.example,DIRECT",
+                    "DOMAIN-SUFFIX,local,DIRECT",
+                    "DOMAIN,steamloopback.host,DIRECT",
+                    "DOMAIN,localhost,DIRECT",
+                    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+                    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+                    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+                    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                    "DOMAIN-SUFFIX,baimaodm.com,DIRECT",
+                    "DOMAIN-SUFFIX,sorani.net,DIRECT",
+                ]
+                if client in ("clash-mobile", "stash"):
+                    before_quic.insert(0, "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve")
+                for rule in before_quic:
+                    self.assertIn(rule, rules, f"{client} 缺少直连/白名单规则: {rule}")
+                    self.assertLess(rules.index(rule), q_idx, f"{client} {rule} 必须位于 QUIC 封堵之前")
+
+                # 海外出口、Cloudflare、Reddit、Tailscale 控制面、Steam 规则集与 MATCH 均位于 QUIC 封堵之后
+                after_quic = [
+                    "DOMAIN-SUFFIX,tailscale.com,🌐 海外服务",
+                    "DOMAIN-SUFFIX,tailscale.io,🌐 海外服务",
+                    "DOMAIN-SUFFIX,claude.ai,🇺🇸 海外出口",
+                    "DOMAIN,api.cloudflare.com,🌐 海外服务",
+                    "DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口",
+                    "DOMAIN-SUFFIX,reddit.com,🇺🇸 海外出口",
+                    "DOMAIN-SUFFIX,redditstatic.com,🇺🇸 海外出口",
+                    "RULE-SET,claude-citadel-steam,🎮 Steam",
+                    "RULE-SET,claude-citadel-gfw,🌐 海外服务",
+                    "MATCH,🇺🇸 海外出口",
+                ]
+                for rule in after_quic:
+                    self.assertIn(rule, rules, f"{client} 缺少规则: {rule}")
+                    self.assertGreater(rules.index(rule), q_idx, f"{client} {rule} 必须位于 QUIC 封堵之后")
+                self.assertLess(
+                    rules.index("DOMAIN,api.cloudflare.com,🌐 海外服务"),
+                    rules.index("DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口"),
+                )
+
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                    yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                    tmp_path = Path(tmp.name)
+                try:
+                    self.assertTrue(validate_with_mihomo(tmp_path), f"{client} mihomo -t 校验失败")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+        # 2. Surge / Shadowrocket / Loon：AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT
+        ini_quic_rule = "AND,((PROTOCOL,UDP),(DEST-PORT,443)),REJECT"
+        for client, tpl in (
+            ("surge", self.surge_tpl),
+            ("shadowrocket", self.shadowrocket_tpl),
+            ("loon", self.loon_tpl),
+        ):
+            with self.subTest(client=client):
+                out = build_ini_based_client(tpl, profile, client)
+                rules = [
+                    line.strip()
+                    for line in out.split("[Rule]", 1)[1].splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                ]
+                self.assertEqual(rules.count(ini_quic_rule), 1, f"{client} 缺少或重复 QUIC 封堵规则")
+                q_idx = rules.index(ini_quic_rule)
+
+                before_quic = [
+                    "DOMAIN-SUFFIX,corp-cn.example,DIRECT",
+                    "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                    "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
+                    "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
+                    "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve",
+                    "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                    "DOMAIN-SUFFIX,baimaodm.com,DIRECT",
+                    "DOMAIN-SUFFIX,sorani.net,DIRECT",
+                ]
+                if client == "loon":
+                    before_quic.insert(0, "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve")
+                for rule in before_quic:
+                    self.assertIn(rule, rules, f"{client} 缺少直连/白名单规则: {rule}")
+                    self.assertLess(rules.index(rule), q_idx, f"{client} {rule} 必须位于 QUIC 封堵之前")
+
+                after_quic = [
+                    "DOMAIN-SUFFIX,tailscale.com,🌐 海外服务",
+                    "DOMAIN,api.cloudflare.com,🌐 海外服务",
+                    "DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口",
+                    "DOMAIN-SUFFIX,reddit.com,🇺🇸 海外出口",
+                    "DOMAIN-SUFFIX,redditstatic.com,🇺🇸 海外出口",
+                ]
+                for rule in after_quic:
+                    self.assertIn(rule, rules, f"{client} 缺少规则: {rule}")
+                    self.assertGreater(rules.index(rule), q_idx, f"{client} {rule} 必须位于 QUIC 封堵之后")
+                self.assertLess(
+                    rules.index("DOMAIN,api.cloudflare.com,🌐 海外服务"),
+                    rules.index("DOMAIN-SUFFIX,cloudflare.com,🇺🇸 海外出口"),
+                )
+
+        # 3. Quantumult X：[general] udp_drop_list 同时包含 STUN、QUIC 与 443
+        qx_out = build_ini_based_client(self.qx_tpl, profile, "qx")
+        general_block = qx_out.split("[general]", 1)[1].split("[server_local]", 1)[0]
+        self.assertIn("fallback_udp_policy = reject", general_block)
+        self.assertIn("udp_drop_list = STUN, QUIC, 443", general_block)
+        self.assertIn("host, api.cloudflare.com, 🌐 海外服务", qx_out)
+        self.assertIn("host-suffix, cloudflare.com, 🇺🇸 海外出口", qx_out)
+        self.assertIn("host-suffix, reddit.com, 🇺🇸 海外出口", qx_out)
+        self.assertIn("host-suffix, redditstatic.com, 🇺🇸 海外出口", qx_out)
+
 
 if __name__ == "__main__":
     unittest.main()

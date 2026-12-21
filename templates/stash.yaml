@@ -155,6 +155,20 @@ proxy-groups:
   filter: (?i)台|tw|taiwan
   proxies: []
 rules:
+# 本地/局域网/私网与 Tailscale CGNAT 直连白名单（优先于 QUIC 封堵，避免误伤本地回环与私网组网）
+- DOMAIN-SUFFIX,local,DIRECT
+- DOMAIN,steamloopback.host,DIRECT
+- DOMAIN,localhost,DIRECT
+- IP-CIDR,0.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+- IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
+- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR6,::1/128,DIRECT,no-resolve
+- IP-CIDR6,fc00::/7,DIRECT,no-resolve
+- IP-CIDR6,fe80::/10,DIRECT,no-resolve
 - DOMAIN-SUFFIX,baimaodm.com,DIRECT
 - DOMAIN-SUFFIX,girigirilove.com,DIRECT
 - DOMAIN-SUFFIX,dmbus.cc,DIRECT
@@ -172,6 +186,8 @@ rules:
 - DOMAIN-SUFFIX,dalvdm.cc,DIRECT
 - DOMAIN-SUFFIX,ezdmw.org,DIRECT
 - DOMAIN-SUFFIX,sorani.net,DIRECT
+# 封堵 HTTP/3 (QUIC / UDP 443)，强制回落 TCP h2，防止不支持 UDP 的出口节点跳过规则直连泄漏真实 IP
+- AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
 # 规则集镜像直连下载：Stash 不支持给 rule-providers 指定代理，客户端启动即拉取，
 # 若下载链路依赖机场节点存活，节点未就绪或抖动就会得到空规则集。
 - DOMAIN,fastly.jsdelivr.net,DIRECT
@@ -235,19 +251,6 @@ rules:
 - PROCESS-NAME,claude,🇺🇸 海外出口
 - PROCESS-NAME,Claude,🇺🇸 海外出口
 - RULE-SET,claude-citadel-claude,🇺🇸 海外出口
-- DOMAIN-SUFFIX,local,DIRECT
-- DOMAIN,steamloopback.host,DIRECT
-- DOMAIN,localhost,DIRECT
-- IP-CIDR,0.0.0.0/8,DIRECT,no-resolve
-- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
-- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
-- IP-CIDR,169.254.0.0/16,DIRECT,no-resolve
-- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
-- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
-- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
-- IP-CIDR6,::1/128,DIRECT,no-resolve
-- IP-CIDR6,fc00::/7,DIRECT,no-resolve
-- IP-CIDR6,fe80::/10,DIRECT,no-resolve
 - RULE-SET,claude-citadel-direct-supplement,DIRECT
 - RULE-SET,claude-citadel-proxy-supplement,🇺🇸 海外出口
 - RULE-SET,claude-citadel-openai,🤖 OpenAI
