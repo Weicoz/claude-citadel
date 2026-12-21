@@ -2261,6 +2261,191 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                 ts_rule = "IP-CIDR,100.64.0.0/10,🕸️ Tailscale,no-resolve"
                 self.assertLess(rules.index(ts_rule), rules.index(expected_cgnat))
 
+    def test_server_prefix_applies_to_domains_and_skips_ips(self):
+        """server_prefix 仅给非 IP 域名 server 补齐前缀（如 app.），跳过 IP 与已有前缀，且镜像与内联端一致。"""
+        import build as build_module
+
+        raw_nodes = [
+            {"name": "🇭🇰 香港 Hysteria2 01", "type": "hysteria2", "server": "hk.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True},
+            {"name": "🇯🇵 日本 已带前缀", "type": "hysteria2", "server": "app.jp.demo.invalid", "port": 443, "password": "p2", "sni": "demo.invalid", "udp": True},
+            {"name": "🇺🇸 美国 IPv4 AnyTLS", "type": "anytls", "server": "198.51.100.8", "port": 8443, "password": "p3", "sni": "demo.invalid", "udp": True},
+            {"name": "🇸🇬 新加坡 IPv6 AnyTLS", "type": "anytls", "server": "2001:db8::1", "port": 8443, "password": "p4", "sni": "demo.invalid", "udp": True},
+        ]
+        profile = {
+            "relays": {
+                "subscriptions": [
+                    {
+                        "name": "vpn07",
+                        "emoji": "🛰️",
+                        "id": "relay_vpn07_3",
+                        "url": "https://primary.demo.invalid/cdn/aliyun/client/subscribe?token=tok&flag=meta",
+                        "server_prefix": "app.",
+                        "mirror_to_gist": True,
+                    }
+                ]
+            }
+        }
+        cache_key = build_module._sub_cache_key(profile["relays"]["subscriptions"][0])
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        build_module._SUBSCRIPTION_NODE_CACHE[cache_key] = raw_nodes
+        try:
+            ctx = build_module.prepare_runtime_context(
+                profile,
+                fetch_subs=True,
+                inline_subs=True,
+                gist_id="abc123gist",
+                gist_meta={"owner": "DemoOwner", "files": {}},
+            )
+            mirrored = yaml.safe_load(ctx["mirrored_files"]["provider-relay_vpn07_3.yaml"])
+            by_name = {p["name"]: p["server"] for p in mirrored["proxies"]}
+            self.assertEqual(by_name["🇭🇰 香港 Hysteria2 01"], "app.hk.demo.invalid")
+            self.assertEqual(by_name["🇯🇵 日本 已带前缀"], "app.jp.demo.invalid")
+            self.assertEqual(by_name["🇺🇸 美国 IPv4 AnyTLS"], "198.51.100.8")
+            self.assertEqual(by_name["🇸🇬 新加坡 IPv6 AnyTLS"], "2001:db8::1")
+
+            stash = build_clash_stash(self.stash_tpl, profile, "stash", runtime_ctx=ctx)
+            s_by_name = {p["name"]: p["server"] for p in stash["proxies"]}
+            self.assertEqual(s_by_name["[vpn07] 🇭🇰 香港 Hysteria2 01"], "app.hk.demo.invalid")
+            self.assertEqual(s_by_name["[vpn07] 🇯🇵 日本 已带前缀"], "app.jp.demo.invalid")
+            self.assertEqual(s_by_name["[vpn07] 🇺🇸 美国 IPv4 AnyTLS"], "198.51.100.8")
+
+            loon = build_ini_based_client(self.loon_tpl, profile, "loon", runtime_ctx=ctx)
+            self.assertIn("[vpn07] 🇭🇰 香港 Hysteria2 01 = Hysteria2,app.hk.demo.invalid,443", loon)
+            self.assertIn("[vpn07] 🇺🇸 美国 IPv4 AnyTLS = anytls,198.51.100.8,8443", loon)
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+    def test_subscribe_api_dynamic_url_discovery_and_fallback(self):
+        """subscribe_api 按 /health -> getSubscribe 实时发现新订阅域名并补齐 flag=meta；认证失败时平滑回退。"""
+        import urllib.error
+        from unittest import mock
+        import build as build_module
+
+        class _FakeResp:
+            def __init__(self, body, status=200, headers=None):
+                self._body = body.encode("utf-8") if isinstance(body, str) else body
+                self.status = status
+                self.headers = headers or {}
+
+            def read(self):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_urls = []
+        seen_auth = []
+
+        def fake_urlopen_ok(req, timeout=30):
+            url = req.full_url
+            seen_urls.append(url)
+            auth = req.get_header("Authorization")
+            if auth:
+                seen_auth.append((url, auth))
+            if url == "https://dead-api.example.com/health":
+                raise TimeoutError("dead")
+            if url == "https://alive-api.example.com/health":
+                return _FakeResp("ok", status=200)
+            if url == "https://alive-api.example.com/cdn/aliyun/user/getSubscribe":
+                return _FakeResp(
+                    '{"data": {"subscribe_url": "https://rotated-sub.example.com/v2/sub?token=fresh_tok"}}',
+                    status=200,
+                )
+            if url == "https://rotated-sub.example.com/v2/sub?token=fresh_tok&flag=meta":
+                good_yaml = yaml.safe_dump({
+                    "proxies": [
+                        {"name": "🇯🇵 新域名节点 01", "type": "hysteria2", "server": "jp.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True}
+                    ]
+                }, allow_unicode=True, sort_keys=False)
+                return _FakeResp(good_yaml, status=200)
+            raise AssertionError(f"意外访问 URL: {url}")
+
+        sub = {
+            "name": "vpn07",
+            "url": "https://dead-api.example.com/cdn/aliyun/client/subscribe?token=old_tok&flag=meta",
+            "user_agent": "clash.meta",
+            "fallback_domains": ["alive-api.example.com"],
+            "subscribe_api": {
+                "path": "/cdn/aliyun/user/getSubscribe",
+                "health_path": "/health",
+                "auth_header": "Bearer demo-token-xyz",
+            },
+        }
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_ok), \
+                 mock.patch("time.sleep", return_value=None):
+                nodes = build_module.fetch_subscription_nodes(sub, timeout=10)
+            self.assertEqual([n["name"] for n in nodes], ["🇯🇵 新域名节点 01"])
+            self.assertIn("https://rotated-sub.example.com/v2/sub?token=fresh_tok&flag=meta", seen_urls)
+            self.assertEqual(
+                seen_auth,
+                [("https://alive-api.example.com/cdn/aliyun/user/getSubscribe", "Bearer demo-token-xyz")],
+            )
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+        # 动态接口 401 时必须平滑回退到 fallback_urls / fallback_domains
+        def fake_urlopen_fallback(req, timeout=30):
+            url = req.full_url
+            if url.endswith("/health"):
+                return _FakeResp("ok", status=200)
+            if url.endswith("/getSubscribe"):
+                raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+            if "dead-api.example.com" in url:
+                raise TimeoutError("primary dead")
+            if "alive-api.example.com" in url:
+                good_yaml = yaml.safe_dump({
+                    "proxies": [
+                        {"name": "🇭🇰 回退节点 01", "type": "hysteria2", "server": "hk.demo.invalid", "port": 443, "password": "p1", "sni": "demo.invalid", "udp": True}
+                    ]
+                }, allow_unicode=True, sort_keys=False)
+                return _FakeResp(good_yaml, status=200)
+            raise AssertionError(f"意外访问 URL: {url}")
+
+        build_module._SUBSCRIPTION_NODE_CACHE.clear()
+        build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+        try:
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen_fallback), \
+                 mock.patch("time.sleep", return_value=None):
+                nodes_fb = build_module.fetch_subscription_nodes(sub, timeout=10)
+            self.assertEqual([n["name"] for n in nodes_fb], ["🇭🇰 回退节点 01"])
+        finally:
+            build_module._SUBSCRIPTION_NODE_CACHE.clear()
+            build_module._SUBSCRIPTION_TRAFFIC_CACHE.clear()
+
+    def test_provider_interval_defaults_and_override(self):
+        """mirror_to_gist 默认 1800s 刷新间隔，支持 provider_interval 覆盖，普通订阅保持 86400s。"""
+        import build as build_module
+
+        profile = {
+            "relays": {
+                "subscriptions": [
+                    {"name": "normal", "url": "https://normal.demo.invalid/sub"},
+                    {"name": "mirrored_default", "id": "m_def", "url": "https://m1.demo.invalid/sub", "mirror_to_gist": True},
+                    {"name": "mirrored_custom", "id": "m_cus", "url": "https://m2.demo.invalid/sub", "mirror_to_gist": True, "provider_interval": 900},
+                ]
+            }
+        }
+        ctx = {
+            "mirrored_provider_urls": {
+                "m_def": "https://gist.githubusercontent.com/Demo/abc/raw/provider-m_def.yaml",
+                "m_cus": "https://gist.githubusercontent.com/Demo/abc/raw/provider-m_cus.yaml",
+            }
+        }
+        cfg = build_clash_stash(self.clash_tpl, profile, "clash", runtime_ctx=ctx)
+        provs = cfg["proxy-providers"]
+        self.assertEqual(provs["normal_1"]["interval"], 86400)
+        self.assertEqual(provs["m_def"]["interval"], 1800)
+        self.assertEqual(provs["m_cus"]["interval"], 900)
+
 
 if __name__ == "__main__":
     unittest.main()

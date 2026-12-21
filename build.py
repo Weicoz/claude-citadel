@@ -664,6 +664,7 @@ SUB_FETCH_ATTEMPTS = 4
 SUB_FETCH_BACKOFF = 1.5
 _EXCLUDE_PROXY_TYPES = set(DEFAULT_EXCLUDE_TYPES.split("|"))
 _EXCLUDE_NAME_RE = re.compile(DEFAULT_EXCLUDE_FILTER)
+_DOMAIN_SERVER_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
 _REMAINING_TRAFFIC_RE = re.compile(
     r"剩余流量\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(TiB|GiB|MiB|TB|GB|MB|T|G|M)\b",
     re.IGNORECASE,
@@ -809,13 +810,20 @@ def format_traffic_badge(traffic):
 
 
 def _sub_cache_key(sub):
-    """构造订阅内存缓存键（含 url、user_agent 与 fallback_domains）。"""
+    """构造订阅内存缓存键（含 url、user_agent、fallback_domains、fallback_urls 与 server_prefix）。"""
     fallbacks = tuple(
         str(d).strip().lower()
         for d in (sub.get("fallback_domains") or [])
         if str(d).strip()
     )
-    return (sub.get("url"), sub.get("user_agent"), fallbacks)
+    fallback_urls = tuple(
+        str(u).strip()
+        for u in (sub.get("fallback_urls") or [])
+        if str(u).strip()
+    )
+    api_cfg = sub.get("subscribe_api") if isinstance(sub.get("subscribe_api"), dict) else {}
+    api_key = (api_cfg.get("path"), api_cfg.get("health_path"), bool(api_cfg.get("auth_header") or api_cfg.get("auth_env")))
+    return (sub.get("url"), sub.get("user_agent"), fallbacks, fallback_urls, sub.get("server_prefix"), api_key)
 
 
 def _sanitize_fetch_error(exc):
@@ -825,43 +833,163 @@ def _sanitize_fetch_error(exc):
     return type(exc).__name__
 
 
-def build_subscription_candidate_urls(sub):
-    """按「主 URL 域名优先 + fallback_domains 顺次探活」构造候选订阅 URL 列表，保留原路径与查询参数。"""
+def apply_server_prefix(node, server_prefix):
+    """对齐官方客户端 _addAppPrefixToYaml 规则：仅对非 IP 域名 server 补齐指定前缀（如 app.）。"""
+    prefix = str(server_prefix or "").strip()
+    if not prefix or not isinstance(node, dict):
+        return node
+    server = str(node.get("server") or "").strip()
+    if not server or not _DOMAIN_SERVER_RE.match(server):
+        return node
+    if server.lower().startswith(prefix.lower()):
+        return node
+    node["server"] = f"{prefix}{server}"
+    return node
+
+
+def _extract_candidate_domains(sub):
+    """提取去重后的候选域名列表（主 URL 域名优先 + fallback_domains）。"""
     url = str(sub.get("url") or "").strip()
-    if not url:
-        return []
-    parsed = urllib.parse.urlparse(url)
-    raw_fallbacks = sub.get("fallback_domains") or []
-    if not raw_fallbacks:
-        return [(parsed.netloc, url)]
-
-    candidates = []
+    parsed = urllib.parse.urlparse(url) if url else None
+    domains = []
     seen = set()
-    if parsed.netloc:
+    if parsed and parsed.netloc:
         seen.add(parsed.netloc.lower())
-        candidates.append((parsed.netloc, url))
-
-    scheme = parsed.scheme or "https"
-    for item in raw_fallbacks:
+        domains.append(parsed.netloc)
+    for item in (sub.get("fallback_domains") or []):
         raw = str(item or "").strip()
         if not raw:
             continue
-        if "://" in raw:
-            domain = urllib.parse.urlparse(raw).netloc.strip()
-        else:
-            domain = raw.split("/", 1)[0].strip()
-        if not domain or domain.lower() in seen:
+        domain = urllib.parse.urlparse(raw).netloc.strip() if "://" in raw else raw.split("/", 1)[0].strip()
+        if domain and domain.lower() not in seen:
+            seen.add(domain.lower())
+            domains.append(domain)
+    return domains
+
+
+def _ensure_flag_query(target_url, base_url=None):
+    """若主订阅 URL 携带 flag 参数而动态发现 URL 缺失，则自动补齐（默认保持原参数）。"""
+    tp = urllib.parse.urlparse(str(target_url or "").strip())
+    if not tp.scheme or not tp.netloc:
+        return None
+    q_pairs = urllib.parse.parse_qsl(tp.query, keep_blank_values=True)
+    if base_url and not any(k == "flag" for k, _ in q_pairs):
+        bp = urllib.parse.urlparse(str(base_url))
+        for k, v in urllib.parse.parse_qsl(bp.query, keep_blank_values=True):
+            if k == "flag" and v:
+                q_pairs.append(("flag", v))
+                break
+    return urllib.parse.urlunparse((tp.scheme, tp.netloc, tp.path, tp.params, urllib.parse.urlencode(q_pairs), tp.fragment))
+
+
+def discover_dynamic_subscribe_url(sub, timeout=10):
+    """对齐官方客户端 DomainTester(/health) + getSubscribe 机制，实时发现最新 subscribe_url。"""
+    api_cfg = sub.get("subscribe_api")
+    if not isinstance(api_cfg, dict):
+        return None
+    api_path = str(api_cfg.get("path") or "").strip()
+    if not api_path:
+        return None
+    if not api_path.startswith("/"):
+        api_path = "/" + api_path
+
+    auth = str(api_cfg.get("auth_header") or "").strip()
+    if not auth and api_cfg.get("auth_env"):
+        auth = os.environ.get(str(api_cfg["auth_env"]).strip(), "").strip()
+    if not auth:
+        return None
+
+    health_path = str(api_cfg.get("health_path") or "").strip()
+    if health_path and not health_path.startswith("/"):
+        health_path = "/" + health_path
+
+    label = sub.get("name", "未命名订阅")
+    ua = sub.get("user_agent") or DEFAULT_SUB_USER_AGENT
+    domains = _extract_candidate_domains(sub)
+    if not domains:
+        return None
+
+    for idx, domain in enumerate(domains):
+        try:
+            if health_path:
+                h_req = urllib.request.Request(f"https://{domain}{health_path}", headers={"User-Agent": ua})
+                with urllib.request.urlopen(h_req, timeout=min(timeout, 5)) as h_resp:
+                    h_status = getattr(h_resp, "status", 200)
+                    if h_status != 200:
+                        continue
+            req = urllib.request.Request(
+                f"https://{domain}{api_path}",
+                headers={"Authorization": auth, "User-Agent": ua},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    continue
+                payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            data = payload.get("data") if isinstance(payload, dict) else None
+            raw_sub_url = data.get("subscribe_url") if isinstance(data, dict) else None
+            if raw_sub_url:
+                normalized = _ensure_flag_query(raw_sub_url, base_url=sub.get("url"))
+                if normalized:
+                    log(f"订阅 {label} 通过动态接口（候选源 #{idx + 1}）获取到最新实时订阅地址")
+                    return normalized
+        except Exception:
             continue
-        seen.add(domain.lower())
-        cand_url = urllib.parse.urlunparse((
-            scheme, domain, parsed.path, parsed.params, parsed.query, parsed.fragment
-        ))
-        candidates.append((domain, cand_url))
-    return candidates or [(parsed.netloc, url)]
+    return None
 
 
-def filter_provider_nodes(raw_nodes, keep_traffic_node=False):
-    """过滤订阅信息/公告节点并去重，保留原始节点名（不加前缀），供 Gist provider 镜像使用。"""
+def build_subscription_candidate_urls(sub, dynamic_url=None):
+    """按「动态发现地址 -> 主 URL 域名 -> fallback_urls -> fallback_domains」构造候选订阅 URL 列表，保留查询参数。"""
+    url = str(sub.get("url") or "").strip()
+    if not url and not dynamic_url:
+        return []
+    candidates = []
+    seen_urls = set()
+
+    def _add(domain_label, cand_url):
+        cu = str(cand_url or "").strip()
+        if cu and cu not in seen_urls:
+            seen_urls.add(cu)
+            candidates.append((domain_label, cu))
+
+    if dynamic_url:
+        dp = urllib.parse.urlparse(dynamic_url)
+        _add(dp.netloc, dynamic_url)
+
+    if url:
+        parsed = urllib.parse.urlparse(url)
+        _add(parsed.netloc, url)
+
+        for extra_u in (sub.get("fallback_urls") or []):
+            eu = str(extra_u or "").strip()
+            if eu:
+                ep = urllib.parse.urlparse(eu)
+                _add(ep.netloc, eu)
+
+        raw_fallbacks = sub.get("fallback_domains") or []
+        if raw_fallbacks:
+            seen_domains = {parsed.netloc.lower()} if parsed.netloc else set()
+            scheme = parsed.scheme or "https"
+            for item in raw_fallbacks:
+                raw = str(item or "").strip()
+                if not raw:
+                    continue
+                if "://" in raw:
+                    domain = urllib.parse.urlparse(raw).netloc.strip()
+                else:
+                    domain = raw.split("/", 1)[0].strip()
+                if not domain or domain.lower() in seen_domains:
+                    continue
+                seen_domains.add(domain.lower())
+                cand_url = urllib.parse.urlunparse((
+                    scheme, domain, parsed.path, parsed.params, parsed.query, parsed.fragment
+                ))
+                _add(domain, cand_url)
+    return candidates
+
+
+def filter_provider_nodes(raw_nodes, keep_traffic_node=False, server_prefix=None):
+    """过滤订阅信息/公告节点并去重，保留原始节点名（不加前缀），可选按官方规则补齐非 IP 域名 server 前缀。"""
     if not isinstance(raw_nodes, list):
         return []
     result = []
@@ -884,6 +1012,7 @@ def filter_provider_nodes(raw_nodes, keep_traffic_node=False):
         seen.add(raw_name)
         node_copy = copy.deepcopy(node)
         node_copy["name"] = raw_name
+        apply_server_prefix(node_copy, server_prefix)
         result.append(node_copy)
     return result
 
@@ -940,7 +1069,8 @@ def fetch_subscription_nodes(sub, timeout=30):
 
     label = sub.get("name", "未命名订阅")
     headers = {"User-Agent": sub.get("user_agent") or DEFAULT_SUB_USER_AGENT}
-    candidates = build_subscription_candidate_urls(sub)
+    dynamic_url = discover_dynamic_subscribe_url(sub, timeout=min(timeout, 10))
+    candidates = build_subscription_candidate_urls(sub, dynamic_url=dynamic_url)
     has_fallbacks = len(candidates) > 1
     primary_timeout = min(timeout, int(sub.get("timeout", 15))) if has_fallbacks else timeout
     fallback_timeout = min(timeout, int(sub.get("fallback_timeout", 10)))
@@ -1236,7 +1366,9 @@ def prepare_runtime_context(
 
         if s.get("mirror_to_gist") and gist_id:
             keep_traffic = bool(s.get("keep_traffic_node", False))
-            clean_live = filter_provider_nodes(raw_nodes, keep_traffic_node=keep_traffic) if raw_nodes else []
+            clean_live = filter_provider_nodes(
+                raw_nodes, keep_traffic_node=keep_traffic, server_prefix=s.get("server_prefix")
+            ) if raw_nodes else []
             if not clean_live:
                 orig_pid = resolve_subscription_pid(s, idx)
                 fname_candidates = [resolve_subscription_gist_filename(s, orig_pid)]
@@ -1299,7 +1431,9 @@ def prepare_runtime_context(
 
         raw_nodes = _SUBSCRIPTION_NODE_CACHE.get(_sub_cache_key(s))
         keep_traffic = bool(s.get("keep_traffic_node", False))
-        clean_nodes = filter_provider_nodes(raw_nodes, keep_traffic_node=keep_traffic) if raw_nodes else []
+        clean_nodes = filter_provider_nodes(
+            raw_nodes, keep_traffic_node=keep_traffic, server_prefix=s.get("server_prefix")
+        ) if raw_nodes else []
         if clean_nodes:
             mirrored_files[gist_filename] = yaml.safe_dump(
                 {"proxies": clean_nodes}, allow_unicode=True, sort_keys=False
@@ -1414,10 +1548,11 @@ def sort_groups_by_provider(entries, order):
 
 
 def filter_and_prefix_subscription_nodes(sub, raw_nodes):
-    """按统一过滤规则清理订阅信息/公告节点并补齐 `[机场名] ` 前缀。"""
+    """按统一过滤规则清理订阅信息/公告节点、补齐 `[机场名] ` 前缀，并按需应用 server_prefix。"""
     if not isinstance(raw_nodes, list):
         return []
     prefix = build_subscription_prefix(sub.get("name", "sub"))
+    server_prefix = sub.get("server_prefix")
     result = []
     seen = set()
     for node in raw_nodes:
@@ -1434,6 +1569,7 @@ def filter_and_prefix_subscription_nodes(sub, raw_nodes):
         seen.add(display)
         node_copy = copy.deepcopy(node)
         node_copy["name"] = display
+        apply_server_prefix(node_copy, server_prefix)
         result.append((display, node_copy))
     return result
 
@@ -1807,11 +1943,12 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
         is_primary = (idx == 1)
         is_mirrored = pid in mirrored_urls
         provider_url = mirrored_urls[pid] if is_mirrored else s["url"]
+        provider_interval = int(s.get("provider_interval") or (1800 if is_mirrored else 86400))
         prov = {
             "type": "http",
             "url": provider_url,
             "path": f"./proxy-providers/{pid}.yaml",
-            "interval": 86400,
+            "interval": provider_interval,
             "proxy": "DIRECT",
             "health-check": {
                 "enable": True,

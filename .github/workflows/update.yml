@@ -2,8 +2,8 @@ name: 自动构建与同步订阅
 
 on:
   schedule:
-    # 每 6 小时自动拉取订阅流量并按滞回阈值重排机场顺序，同步更新 Secret Gist
-    - cron: '0 */6 * * *'
+    # 每小时自动实时同步订阅节点（含动态域名/getSubscribe 发现与流量均衡重排），同步更新 Secret Gist
+    - cron: '0 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:

@@ -89,6 +89,9 @@ relays:
   #   并在 clash.yaml / clash-mobile.yaml 中改指向该 Gist 固定 raw URL；全部候选域名不可达时自动回退沿用上次已发布的 Gist 文件
   # - gist_filename: 镜像到 Gist 的文件名（可选，默认 provider-<pid>.yaml）
   # - keep_traffic_node: 是否在镜像 provider 中保留「剩余流量」信息节点（可选，默认 false）
+  # - server_prefix: 对非 IP 域名节点自动补齐前缀（如 "app."，对齐官方客户端规则；IP 节点不受影响）
+  # - provider_interval: 客户端拉取该 proxy-provider 的刷新周期秒数（mirror_to_gist 默认 1800，普通默认 86400）
+  # - subscribe_api: 可选动态订阅发现接口（如 V2Board getSubscribe），先用 /health 探活并获取最新 subscribe_url，失败回退 url + fallback_domains
   subscriptions:
     - name: "猫咪云"
       emoji: "🐱"
@@ -105,6 +108,12 @@ relays:
     #   id: "relay_demo_3"
     #   url: "https://primary.example.com/client/subscribe?token=example_token_3&flag=meta"
     #   user_agent: "clash.meta"
+    #   server_prefix: "app."
+    #   provider_interval: 1800
+    #   subscribe_api:
+    #     path: "/cdn/aliyun/user/getSubscribe"
+    #     health_path: "/health"
+    #     auth_header: "Bearer example_auth_data"
     #   fallback_domains:
     #     - "backup1.example.com"
     #     - "backup2.example.org"
