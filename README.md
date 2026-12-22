@@ -261,6 +261,9 @@ diy_groups:
 
 Clash / Mihomo 还可在 `network.sniffer` 开启 `parse-pure-ip`，让模拟器的纯 IP HTTPS 流量还原 SNI 后命中域名规则。
 
+> [!TIP]
+> 仓库内置纯标准库跨平台拨测脚本 [`scripts/e7_route_check.py`](scripts/e7_route_check.py)，可经本地 mixed 端口原始 socket 逐节点探测 `mgs-t.playstove.com`、自动恢复选择器并输出脱敏 Go RE2 过滤清单，详细用法见 [`docs/guide.md`](docs/guide.md)。
+
 ---
 
 ## 二、效果是怎么样（分流拓扑与实际效果）
