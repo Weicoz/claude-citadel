@@ -468,19 +468,22 @@ Shadowrocket 的加固参数已写入 `shadowrocket.conf` 的 `[General]` 段（
 | `claude-citadel-clash-mobile.yaml` | **Android 移动端**（Android Bettbox） | 移动端专属节点（`EasyTier WG` / `Tailscale`）、自动剔除桌面进程规则并按 `mobile_tun_exclude_remove` 隔离虚拟网段 |
 | `bettbox-desktop-patch.json` | **仅限 PC 桌面端 Bettbox** | 自动从 `profile.yaml` 的 `network.tun_exclude_address` 合并 8 条默认私网 CIDRs 派生，仅含白名单安全键（`networkProps.bypassPrivateRoute*`、`endpoint-independent-nat: true`、`ipv6: false`、`overrideSniffer/Experimental: false`），**零包含** token/secret/订阅/网卡名/窗口状态 |
 
-使用仓内零依赖脚本 [`scripts/sync_bettbox_desktop.py`](scripts/sync_bettbox_desktop.py) 可在多台 PC 上一键幂等同步（停 Bettbox UI 与 `BettboxCore` → 自动备份 `config.json` → 仅覆写白名单键、完整保留各机本地 `profiles`/`selectedMap`/`interface-name`/`windowProps`/`secret` → 自动拉起并校验实时 `GET /configs`）：
+使用仓内零依赖脚本 [`scripts/sync_bettbox_desktop.py`](scripts/sync_bettbox_desktop.py) 可在多台 PC 上一键幂等同步（自动探测 macOS `config.json` 与 Windows `%APPDATA%` / `%LOCALAPPDATA%` 下 `com.appshub\Bettbox\{config.json,shared_preferences.json}` 等路径，同目录同时存在时优先 `config.json`，并透明读写 `shared_preferences.json` 中的 `flutter.config` 紧凑 JSON 字符串；停 Bettbox UI 与 `BettboxCore` → 自动备份 `.bak-sync-*` → 仅覆写白名单键、完整保留各机本地 `profiles`/`selectedMap`/`interface-name`/`windowProps`/`secret` 及外层键 → 自动拉起并校验实时 `GET /configs`）。另支持可选通用参数 `--extra-exclude`（可重复）与 `--extra-exclude-file`（逐行忽略空行与 `#` 注释）将宿主机附加 CIDR 保序去重合并进 `bypassPrivateRouteAddress`：
 
 ```bash
 # macOS（先 --dry-run 核对键级 diff，再去掉 --dry-run 正式执行）
 python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json --dry-run
 python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json
 
-# 或直接从你的私有 Secret Gist Raw URL 拉取（无需本地构建）
-python3 scripts/sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json"
+# 或直接从你的私有 Secret Gist Raw URL 拉取，并按需附加本机额外排除段（示例为 RFC 5737 保留段）
+python3 scripts/sync_bettbox_desktop.py \
+  --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json" \
+  --extra-exclude 203.0.113.0/24 \
+  --extra-exclude-file ~/.config/bettbox-extra-excludes.txt
 ```
 
 ```powershell
-# Windows (PowerShell)：先 --dry-run 核对，再正式执行
+# Windows (PowerShell)：自动兼容 config.json 与 shared_preferences.json（先 --dry-run 核对，再正式执行）
 python scripts\sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json" --dry-run
 python scripts\sync_bettbox_desktop.py --patch-url "https://gist.githubusercontent.com/<USER>/<GIST_ID>/raw/bettbox-desktop-patch.json"
 ```

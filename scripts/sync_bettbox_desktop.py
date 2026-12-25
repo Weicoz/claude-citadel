@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""跨 macOS / Windows 的 Bettbox 桌面端 config.json 停机幂等同步脚本。
+"""跨 macOS / Windows 的 Bettbox 桌面端配置停机幂等同步脚本。
 
 仅依赖 Python 3 标准库，绝不包含任何个人 IP、token 或凭据。
 工作流：
-1. 读取并严格校验声明式白名单补丁 JSON（拒绝任何未知键、凭据键或启用 IPv6）。
-2. 自动探测本机 Bettbox config.json，计算键级差异；--dry-run 仅打印 diff 不做改动。
-3. 正常模式：优雅退出 Bettbox UI 并等待 BettboxCore 释放 -> 备份 config.json ->
-   原子写入白名单键（完整保留本机 profiles/selectedMap/interfaceName/windowProps/secret 等）->
-   重新拉起 Bettbox -> 轮询运行态 GET /configs 验证 tun.route-exclude-address 与
-   endpoint-independent-nat 生效（secret 仅内存读取，绝不回显）。
+1. 读取并严格校验声明式白名单补丁 JSON（拒绝任何未知键、凭据键或启用 IPv6），
+   可选合并 --extra-exclude / --extra-exclude-file 附加绕行 CIDR。
+2. 自动探测本机 Bettbox config.json 或 Windows shared_preferences.json（透明解析
+   flutter.config JSON 字符串），计算键级差异；--dry-run 仅打印 diff 不做改动。
+3. 正常模式：优雅退出 Bettbox UI 并等待 BettboxCore 释放 -> 备份原配置 ->
+   原子写入白名单键（完整保留本机 profiles/selectedMap/interfaceName/windowProps/secret
+   及 shared_preferences 外层其余键）-> 重新拉起 Bettbox -> 轮询运行态 GET /configs 验证
+   tun.route-exclude-address 与 endpoint-independent-nat 生效（secret 仅内存读取，绝不回显）。
 """
 
 import argparse
@@ -38,25 +40,87 @@ def log(msg, level="INFO"):
     print(f"[{level}] {msg}")
 
 
+def _parse_cidr(item, field_name):
+    if not isinstance(item, str):
+        raise ValueError(f"{field_name} 必须为字符串")
+    text = item.strip()
+    if not text or any(ch.isspace() for ch in text):
+        raise ValueError(f"{field_name} 包含非法空白: {item!r}")
+    try:
+        net = ipaddress.ip_network(text, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"{field_name} 不是合法 CIDR/IP: {text!r}") from exc
+    return text, str(net)
+
+
 def _validate_cidr_list(raw_list, field_name):
     if not isinstance(raw_list, list) or len(raw_list) == 0:
         raise ValueError(f"{field_name} 必须为非空 CIDR 字符串列表")
     cleaned = []
-    seen = set()
+    seen_norm = set()
     for idx, item in enumerate(raw_list):
-        if not isinstance(item, str):
-            raise ValueError(f"{field_name}[{idx}] 必须为字符串")
-        text = item.strip()
-        if not text or any(ch.isspace() for ch in text):
-            raise ValueError(f"{field_name}[{idx}] 包含非法空白: {item!r}")
-        try:
-            ipaddress.ip_network(text, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"{field_name}[{idx}] 不是合法 CIDR/IP: {text!r}") from exc
-        if text not in seen:
-            seen.add(text)
+        text, norm = _parse_cidr(item, f"{field_name}[{idx}]")
+        if norm not in seen_norm:
+            seen_norm.add(norm)
             cleaned.append(text)
     return cleaned
+
+
+def load_extra_excludes(extra_excludes=None, extra_exclude_files=None):
+    """收集并校验 --extra-exclude 与 --extra-exclude-file 中的附加 CIDR，保序去重返回规范 CIDR 列表。"""
+    result = []
+    seen_norm = set()
+
+    for idx, raw_item in enumerate(extra_excludes or []):
+        _, norm = _parse_cidr(raw_item, f"--extra-exclude[{idx}]")
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            result.append(norm)
+
+    file_list = extra_exclude_files or []
+    if isinstance(file_list, (str, Path)):
+        file_list = [file_list]
+    for file_arg in file_list:
+        if not file_arg:
+            continue
+        path = Path(file_arg).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"附加排除地址文件不存在: {path}")
+        for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+            cleaned_line = raw_line.split("#", 1)[0].strip()
+            if not cleaned_line:
+                continue
+            _, norm = _parse_cidr(cleaned_line, f"{path}:{line_no}")
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                result.append(norm)
+
+    return result
+
+
+def merge_extra_excludes(normalized_patch, extra_cidrs):
+    """将已校验的附加 CIDR 保序去重合并进 networkProps.bypassPrivateRouteAddress。"""
+    if not extra_cidrs:
+        return normalized_patch
+    merged_patch = copy.deepcopy(normalized_patch)
+    np = merged_patch.setdefault("networkProps", {})
+    base_list = list(np.get("bypassPrivateRouteAddress") or [])
+
+    merged = []
+    seen_norm = set()
+    for idx, item in enumerate(base_list):
+        text, norm = _parse_cidr(item, f"networkProps.bypassPrivateRouteAddress[{idx}]")
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            merged.append(text)
+    for idx, item in enumerate(extra_cidrs):
+        _, norm = _parse_cidr(item, f"extra_exclude[{idx}]")
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            merged.append(norm)
+
+    np["bypassPrivateRouteAddress"] = merged
+    return merged_patch
 
 
 def validate_patch_payload(payload):
@@ -191,7 +255,7 @@ def apply_whitelist_patch(current_config, normalized_patch):
 
 
 def detect_config_path(system_name=None, env=None, home=None):
-    """按操作系统自动探测 Bettbox 桌面端 config.json 路径。"""
+    """按操作系统自动探测 Bettbox 桌面端 config.json / shared_preferences.json 路径。"""
     sys_name = (system_name or platform.system()).lower()
     env_map = env if env is not None else os.environ
     home_dir = Path(home) if home is not None else Path.home()
@@ -200,14 +264,20 @@ def detect_config_path(system_name=None, env=None, home=None):
     if sys_name == "darwin":
         candidates.append(home_dir / "Library" / "Application Support" / "com.appshub.bettbox" / "config.json")
     elif sys_name == "windows":
-        appdata = env_map.get("APPDATA")
-        local_appdata = env_map.get("LOCALAPPDATA")
+        appdata = (env_map.get("APPDATA") or "").strip()
+        local_appdata = (env_map.get("LOCALAPPDATA") or "").strip()
         if appdata:
-            candidates.append(Path(appdata) / "com.appshub.bettbox" / "config.json")
-            candidates.append(Path(appdata) / "Bettbox" / "config.json")
+            base = Path(appdata)
+            candidates.append(base / "com.appshub" / "Bettbox" / "config.json")
+            candidates.append(base / "com.appshub" / "Bettbox" / "shared_preferences.json")
+            candidates.append(base / "com.appshub.bettbox" / "config.json")
+            candidates.append(base / "Bettbox" / "config.json")
         if local_appdata:
-            candidates.append(Path(local_appdata) / "com.appshub.bettbox" / "config.json")
-            candidates.append(Path(local_appdata) / "Bettbox" / "config.json")
+            local_base = Path(local_appdata)
+            candidates.append(local_base / "com.appshub" / "Bettbox" / "config.json")
+            candidates.append(local_base / "com.appshub" / "Bettbox" / "shared_preferences.json")
+            candidates.append(local_base / "com.appshub.bettbox" / "config.json")
+            candidates.append(local_base / "Bettbox" / "config.json")
     else:
         candidates.append(home_dir / ".config" / "com.appshub.bettbox" / "config.json")
         candidates.append(home_dir / ".config" / "bettbox" / "config.json")
@@ -217,7 +287,51 @@ def detect_config_path(system_name=None, env=None, home=None):
             return path
     if candidates:
         return candidates[0]
-    raise FileNotFoundError("无法确定当前平台的 Bettbox config.json 默认路径，请通过 --config-path 指定")
+    raise FileNotFoundError("无法确定当前平台的 Bettbox 配置文件默认路径，请通过 --config-path 指定")
+
+
+def load_bettbox_config_storage(config_path):
+    """读取 Bettbox config.json 或 Windows shared_preferences.json（透明解析 flutter.config JSON 字符串）。
+
+    返回 (inner_config_dict, storage_meta)。JSON 损坏或结构异常时直接报错拒写。
+    """
+    path = Path(config_path)
+    try:
+        raw_outer = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"配置文件 JSON 损坏，已拒绝处理: {path}: {exc}") from exc
+    if not isinstance(raw_outer, dict):
+        raise ValueError(f"目标配置文件根层级不是 JSON 对象: {path}")
+
+    is_shared_prefs = ("flutter.config" in raw_outer) or (path.name.lower() == "shared_preferences.json")
+    if is_shared_prefs:
+        if "flutter.config" not in raw_outer:
+            raise ValueError(f"shared_preferences.json 缺少 flutter.config 键，已拒绝处理: {path}")
+        raw_inner = raw_outer["flutter.config"]
+        if not isinstance(raw_inner, str):
+            raise ValueError(f"shared_preferences.json 中的 flutter.config 必须为 JSON 字符串: {path}")
+        try:
+            inner_config = json.loads(raw_inner)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"shared_preferences.json 中的 flutter.config JSON 损坏，已拒绝处理: {path}: {exc}") from exc
+        if not isinstance(inner_config, dict):
+            raise ValueError(f"shared_preferences.json 中的 flutter.config 不是 JSON 对象: {path}")
+        return inner_config, {"mode": "shared_preferences", "outer": raw_outer}
+
+    return raw_outer, {"mode": "config_json", "outer": raw_outer}
+
+
+def serialize_bettbox_config_storage(updated_inner, storage_meta=None):
+    """按存储格式序列化配置：shared_preferences 仅更新 flutter.config 为紧凑 JSON 字符串并保留其余外层键。"""
+    if storage_meta and storage_meta.get("mode") == "shared_preferences":
+        updated_outer = copy.deepcopy(storage_meta["outer"])
+        updated_outer["flutter.config"] = json.dumps(
+            updated_inner,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        return json.dumps(updated_outer, indent=2, ensure_ascii=False) + "\n"
+    return json.dumps(updated_inner, indent=2, ensure_ascii=False) + "\n"
 
 
 def load_patch_source(patch_file=None, patch_url=None, timeout=20):
@@ -446,14 +560,14 @@ def verify_live_configs(config_data, normalized_patch, timeout=25):
     raise RuntimeError(f"轮询运行态 GET /configs 超时（{timeout}s）：{last_err}")
 
 
-def backup_and_write_config(config_path, updated_config):
-    """备份原 config.json 并通过临时文件原子替换写入。"""
+def backup_and_write_config(config_path, updated_config, storage_meta=None):
+    """备份原配置文件并通过临时文件原子替换写入。"""
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_path = config_path.with_name(f"{config_path.name}.bak-sync-{stamp}")
     shutil.copy2(config_path, backup_path)
 
     tmp_path = config_path.with_name(f"{config_path.name}.tmp.{os.getpid()}")
-    serialized = json.dumps(updated_config, indent=2, ensure_ascii=False) + "\n"
+    serialized = serialize_bettbox_config_storage(updated_config, storage_meta=storage_meta)
     try:
         tmp_path.write_text(serialized, encoding="utf-8")
         try:
@@ -485,12 +599,26 @@ def print_diffs(diffs):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Bettbox 桌面端 config.json 白名单停机幂等同步脚本（支持 macOS / Windows）"
+        description="Bettbox 桌面端配置（config.json / shared_preferences.json）白名单停机幂等同步脚本（支持 macOS / Windows）"
     )
     parser.add_argument("--patch-file", help="本地 bettbox-desktop-patch.json 路径")
     parser.add_argument("--patch-url", help="远端 bettbox-desktop-patch.json Raw URL（如 Secret Gist）")
-    parser.add_argument("--config-path", help="显式指定 Bettbox config.json 路径（默认按 OS 自动探测）")
+    parser.add_argument("--config-path", help="显式指定 Bettbox config.json 或 shared_preferences.json 路径（默认按 OS 自动探测）")
     parser.add_argument("--app-path", help="显式指定 Bettbox 可执行程序/应用包路径")
+    parser.add_argument(
+        "--extra-exclude",
+        action="append",
+        default=[],
+        metavar="CIDR",
+        help="可选（可重复）：额外绕行 CIDR/IP，校验后保序去重合并进 bypassPrivateRouteAddress",
+    )
+    parser.add_argument(
+        "--extra-exclude-file",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="可选（可重复）：逐行读取额外绕行 CIDR/IP 文件（自动忽略空行与 # 注释），保序去重合并",
+    )
     parser.add_argument("--dry-run", action="store_true", help="仅校验补丁并打印键级 diff，不停止进程不写磁盘")
     parser.add_argument("--no-restart", action="store_true", help="写入后不自动拉起 Bettbox（跳过运行态校验）")
     parser.add_argument("--force-restart", action="store_true", help="即使磁盘无 diff 也重启并校验运行态")
@@ -499,17 +627,21 @@ def main(argv=None):
 
     raw_patch = load_patch_source(patch_file=args.patch_file, patch_url=args.patch_url)
     normalized_patch = validate_patch_payload(raw_patch)
+    extra_cidrs = load_extra_excludes(
+        extra_excludes=args.extra_exclude,
+        extra_exclude_files=args.extra_exclude_file,
+    )
+    if extra_cidrs:
+        normalized_patch = merge_extra_excludes(normalized_patch, extra_cidrs)
 
     config_path = Path(args.config_path).expanduser() if args.config_path else detect_config_path()
     if not config_path.is_file():
         raise FileNotFoundError(f"未找到 Bettbox 配置文件: {config_path}")
 
-    current_config = json.loads(config_path.read_text(encoding="utf-8"))
-    if not isinstance(current_config, dict):
-        raise ValueError(f"目标 config.json 根层级不是 JSON 对象: {config_path}")
+    current_config, storage_meta = load_bettbox_config_storage(config_path)
 
     diffs = compute_key_diff(current_config, normalized_patch)
-    log(f"目标配置文件: {config_path}")
+    log(f"目标配置文件: {config_path}（格式: {storage_meta['mode']}）")
     print_diffs(diffs)
 
     if args.dry_run:
@@ -518,7 +650,7 @@ def main(argv=None):
 
     sys_name = platform.system().lower()
     if not diffs and not args.force_restart:
-        log("磁盘 config.json 已与补丁完全一致；校验当前运行态...")
+        log("磁盘配置已与补丁完全一致；校验当前运行态...")
         if not args.no_restart:
             try:
                 summary = verify_live_configs(current_config, normalized_patch, timeout=5)
@@ -533,11 +665,15 @@ def main(argv=None):
 
     detected_app = stop_bettbox_gracefully(sys_name, timeout=args.wait_timeout)
     # 停机后重新读取一次磁盘，确保拿到 Bettbox 退出前最后一次落盘的最新状态（如最新 selectedMap）
-    fresh_config = json.loads(config_path.read_text(encoding="utf-8"))
+    fresh_config, fresh_storage_meta = load_bettbox_config_storage(config_path)
     fresh_diffs = compute_key_diff(fresh_config, normalized_patch)
     if fresh_diffs:
         updated_config = apply_whitelist_patch(fresh_config, normalized_patch)
-        backup_path = backup_and_write_config(config_path, updated_config)
+        backup_path = backup_and_write_config(
+            config_path,
+            updated_config,
+            storage_meta=fresh_storage_meta,
+        )
         log(f"已备份原配置至: {backup_path}")
         log(f"已原子写入 {len(fresh_diffs)} 项白名单配置至: {config_path}")
     else:

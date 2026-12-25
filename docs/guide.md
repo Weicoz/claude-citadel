@@ -14,11 +14,18 @@ python3 build.py --profile profile.example.yaml
 
 ## 二、Bettbox 桌面端配置幂等同步（`scripts/sync_bettbox_desktop.py`）
 
-用于将 `build.py` 派生的白名单补丁（`bettbox-desktop-patch.json`）幂等同步到 macOS / Windows 桌面端 Bettbox 的 `config.json`，完整保留本机订阅、窗口与 `secret` 等专属字段。
+用于将 `build.py` 派生的白名单补丁（`bettbox-desktop-patch.json`）幂等同步到 macOS / Windows 桌面端 Bettbox 配置，自动探测 `config.json` 与 Windows `%APPDATA%` / `%LOCALAPPDATA%` 下的 `com.appshub\Bettbox\{config.json,shared_preferences.json}`（同目录优先 `config.json`），透明兼容 `shared_preferences.json` 的 `flutter.config` 紧凑 JSON 字符串读写，完整保留本机订阅、窗口、`secret` 与外层其余键。支持可选 `--extra-exclude`（可重复）与 `--extra-exclude-file`（忽略空行与 `#` 注释）追加本机额外绕行 CIDR。
 
 ```sh
 # 先 --dry-run 预览键级差异
 python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json --dry-run
+
+# 可选附加本机额外排除段（示例使用 RFC 5737 保留网段）
+python3 scripts/sync_bettbox_desktop.py \
+  --patch-file output/bettbox-desktop-patch.json \
+  --extra-exclude 203.0.113.0/24 \
+  --extra-exclude-file /path/to/extra-excludes.txt \
+  --dry-run
 
 # 确认无误后执行停机写入与运行态校验
 python3 scripts/sync_bettbox_desktop.py --patch-file output/bettbox-desktop-patch.json
