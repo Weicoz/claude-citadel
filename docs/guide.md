@@ -10,6 +10,11 @@ python3 -m unittest discover -s tests -v
 python3 build.py --profile profile.example.yaml
 ```
 
+### 客户端自动容灾切换（`🔀 中转节点` → `🛟 Fallback`）
+
+- Clash / Clash-Mobile / Stash 默认保留 `⚡ 自动择优` 以兼容已有 `selectedMap`，同时拆出 `⚡ 中转 TCP 择优`（排除 Hysteria2）与 `⚡ 中转 Hy2 择优`（懒探测），由 `🛟 Fallback` 按「TCP 择优 → Hy2 择优 → 非排除静态直连」顺序自动降级。
+- 客户端升级配置后，可在策略组面板将 `🔀 中转节点` 手动切换至 `🛟 Fallback`，以启用 HTTPS 探针（`https://www.gstatic.com/generate_204`）与协议分层自动容灾。
+
 ---
 
 ## 二、Bettbox 桌面端配置幂等同步（`scripts/sync_bettbox_desktop.py`）

@@ -35,12 +35,21 @@ TEMPLATES_DIR = ROOT / "templates"
 OUTPUT_DIR = ROOT / "output"
 
 DEFAULT_EXCLUDE_FILTER = "(?i)剩余流量|套餐到期|重置|官网|过期|公告|通知|距离下次|traffic|expire|reset|节点不通|节点频繁故障|发工单|工单|TG频道|频道|群组|客服|故障"
-DEFAULT_PROBE_URL = "http://cp.cloudflare.com/generate_204"
+DEFAULT_PROBE_URL = "https://www.gstatic.com/generate_204"
 DEFAULT_EXPECTED_STATUS = "204"
-DEFAULT_TIMEOUT = 4000
-DEFAULT_TOLERANCE = 100
-DEFAULT_PRIMARY_INTERVAL = 90
+DEFAULT_TIMEOUT = 3000
+DEFAULT_TOLERANCE = 80
+DEFAULT_PRIMARY_INTERVAL = 60
 DEFAULT_STANDBY_INTERVAL = 300
+DEFAULT_MAX_FAILED_TIMES = 2
+AUTO_TCP_GROUP_NAME = "⚡ 中转 TCP 择优"
+AUTO_HY2_GROUP_NAME = "⚡ 中转 Hy2 择优"
+SUB_UPDATE_GROUP_NAME = "🔄 订阅更新"
+AUTO_TCP_EXCLUDE_TYPE = "hysteria2"
+AUTO_HY2_EXCLUDE_TYPE = "anytls|vless|ss|vmess|trojan"
+AUTO_HY2_INTERVAL = 120
+AUTO_HY2_TOLERANCE = 100
+_HY2_EXCLUDED_TYPES_SET = frozenset(AUTO_HY2_EXCLUDE_TYPE.split("|")) | frozenset({"shadowsocks"})
 # 订阅拉取、节点过滤与内联标记的共用约定：provider 与链路组合必须用同一套规则，
 # 否则组合条目的 dialer-proxy 会指向不存在的节点名，整个配置直接加载失败。
 DEFAULT_EXCLUDE_TYPES = "direct|reject|compatible|pass"
@@ -664,7 +673,7 @@ SUB_FETCH_ATTEMPTS = 4
 SUB_FETCH_BACKOFF = 1.5
 _EXCLUDE_PROXY_TYPES = set(DEFAULT_EXCLUDE_TYPES.split("|"))
 _EXCLUDE_NAME_RE = re.compile(DEFAULT_EXCLUDE_FILTER)
-_DOMAIN_SERVER_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
+_DOMAIN_SERVER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$")
 _REMAINING_TRAFFIC_RE = re.compile(
     r"剩余流量\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(TiB|GiB|MiB|TB|GB|MB|T|G|M)\b",
     re.IGNORECASE,
@@ -1523,6 +1532,21 @@ def is_excluded_from_auto(name, excluded):
     return raw in excluded or provider_key(name) in excluded
 
 
+def _is_subscription_dead(sub, pid, traffic_map):
+    """依据 runtime_ctx.traffic_map 判断订阅是否已耗尽或已过期。"""
+    if not isinstance(traffic_map, dict) or not traffic_map:
+        return False
+    sub_name = str(sub.get("name") or "").strip().lower() if isinstance(sub, dict) else ""
+    pid_raw = str(pid or "").strip()
+    for key in (sub_name, pid_raw.lower(), pid_raw):
+        if not key:
+            continue
+        info = traffic_map.get(key)
+        if isinstance(info, dict) and (info.get("exhausted") or info.get("expired")):
+            return True
+    return False
+
+
 def order_by_provider(items, order, name_of=None):
     """按 relays.order 稳定排序；未列出的来源排在已列出的之后，保持原序。"""
     if not order:
@@ -1633,7 +1657,7 @@ def build_chain_pool(relays_cfg, provider_order=None, client_type=None):
     return pool
 
 
-def resolve_chain_group_options(chain_cfg):
+def resolve_chain_group_options(chain_cfg, include_max_failed_times=False):
     """解析 claude_exits.chain_groups 的可选配置，缺省值等于仓库默认行为。"""
     cfg = chain_cfg if isinstance(chain_cfg, dict) else {}
     probe_cfg = cfg.get("probe") if isinstance(cfg.get("probe"), dict) else {}
@@ -1642,18 +1666,24 @@ def resolve_chain_group_options(chain_cfg):
     def pick(value, default):
         return default if value is None or value == "" else value
 
+    probe_dict = {
+        "url": pick(probe_cfg.get("url"), DEFAULT_PROBE_URL),
+        "expected-status": str(pick(probe_cfg.get("expected_status"), DEFAULT_EXPECTED_STATUS)),
+        "interval": int(pick(probe_cfg.get("interval"), DEFAULT_STANDBY_INTERVAL)),
+        "timeout": int(pick(probe_cfg.get("timeout"), DEFAULT_TIMEOUT)),
+    }
+    if include_max_failed_times:
+        probe_dict["max-failed-times"] = int(
+            pick(probe_cfg.get("max_failed_times"), DEFAULT_MAX_FAILED_TIMES)
+        )
+
     return {
         "auto_select": bool(pick(cfg.get("auto_select"), True)),
         "fallback": bool(pick(cfg.get("fallback"), True)),
         "picker": bool(pick(cfg.get("picker"), True)),
         "lazy": bool(pick(cfg.get("lazy"), True)),
         "tolerance": int(pick(probe_cfg.get("tolerance"), DEFAULT_TOLERANCE)),
-        "probe": {
-            "url": pick(probe_cfg.get("url"), DEFAULT_PROBE_URL),
-            "expected-status": str(pick(probe_cfg.get("expected_status"), DEFAULT_EXPECTED_STATUS)),
-            "interval": int(pick(probe_cfg.get("interval"), DEFAULT_STANDBY_INTERVAL)),
-            "timeout": int(pick(probe_cfg.get("timeout"), DEFAULT_TIMEOUT)),
-        },
+        "probe": probe_dict,
         "names": {
             "auto_select": pick(names_cfg.get("auto_select"), "⚡ {exit} 自动择优"),
             "fallback": pick(names_cfg.get("fallback"), "🛟 {exit} Fallback"),
@@ -1663,13 +1693,17 @@ def resolve_chain_group_options(chain_cfg):
     }
 
 
-def expand_chain_exits(claude_custom, pool, chain_cfg=None, auto_exclude=None):
+def expand_chain_exits(
+    claude_custom, pool, chain_cfg=None, auto_exclude=None, include_max_failed_times=False
+):
     """按出口分块展开：原出口 → 自动择优 / Fallback → 链路清单或全部固定链路。
 
     auto_exclude 命中的前置节点只保留在手动链路清单，不进入自动择优与 Fallback。
     返回 (条目列表, 隐藏节点列表, 新增策略组, 出口组内的条目顺序)。
     """
-    opts = resolve_chain_group_options(chain_cfg)
+    opts = resolve_chain_group_options(
+        chain_cfg, include_max_failed_times=include_max_failed_times
+    )
     excluded = auto_exclude or set()
     expanded, hidden, aux_groups, group_order = [], [], [], []
     hidden_seen = set()
@@ -1814,12 +1848,18 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
     auto_exclude = resolve_auto_exclude(relays_cfg)
 
     # 链路组合：每个前置节点 × 每个出口展开成固定条目，选中即完整链路
+    supports_max_failed_times = (client_type != "stash")
     chain_hidden, chain_groups, chain_order = [], [], []
     if claude_cfg.get("chain_all_relay_nodes"):
         chain_pool = build_chain_pool(relays_cfg, provider_order=provider_order, client_type=client_type)
         exit_count = len([p for p in claude_custom if isinstance(p, dict) and p.get("name")])
         claude_custom, chain_hidden, chain_groups, chain_order = expand_chain_exits(
-            claude_custom, chain_pool, claude_cfg.get("chain_groups"), auto_exclude=auto_exclude)
+            claude_custom,
+            chain_pool,
+            claude_cfg.get("chain_groups"),
+            auto_exclude=auto_exclude,
+            include_max_failed_times=supports_max_failed_times,
+        )
         combo_count = len(claude_custom) - exit_count
         log(f"海外出口链路组合：前置节点 {len(chain_pool)} 个 × 出口 {exit_count} 个 = {combo_count} 条组合"
             f"（另含 {exit_count} 条原出口、{len(chain_groups)} 个组合策略组）")
@@ -1914,14 +1954,19 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
     relay_sub_entries = []
     stash_all_inlined_nodes = []
     stash_auto_inlined_nodes = []
+    stash_auto_tcp_nodes = []
+    stash_auto_hy2_nodes = []
+    has_mirrored_provider = False
 
     mirrored_urls = ctx.get("mirrored_provider_urls") or {}
+    traffic_map = ctx.get("traffic_map") or {}
     for idx, s in enumerate(relay_subs, 1):
         if not isinstance(s, dict) or not s.get("url"):
             continue
         pid = resolve_subscription_pid(s, idx)
         sub_name = s.get("name", pid)
-        excluded = is_excluded_from_auto(sub_name, auto_exclude)
+        dead_sub = _is_subscription_dead(s, pid, traffic_map)
+        excluded = is_excluded_from_auto(sub_name, auto_exclude) or dead_sub
         prefix = build_subscription_prefix(sub_name)
 
         # Stash 会忽略 Mihomo 专有的 proxy-providers.override.additional-prefix 与 exclude-filter，
@@ -1940,8 +1985,14 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                         inlined_names.append(display_name)
                     if display_name not in stash_all_inlined_nodes:
                         stash_all_inlined_nodes.append(display_name)
-                    if not excluded and display_name not in stash_auto_inlined_nodes:
-                        stash_auto_inlined_nodes.append(display_name)
+                    if not excluded:
+                        if display_name not in stash_auto_inlined_nodes:
+                            stash_auto_inlined_nodes.append(display_name)
+                        node_type = str(node_copy.get("type", "")).lower()
+                        if node_type != AUTO_TCP_EXCLUDE_TYPE and display_name not in stash_auto_tcp_nodes:
+                            stash_auto_tcp_nodes.append(display_name)
+                        if node_type not in _HY2_EXCLUDED_TYPES_SET and display_name not in stash_auto_hy2_nodes:
+                            stash_auto_hy2_nodes.append(display_name)
 
         relay_sub_entries.append((idx, s, pid, inlined_names))
         if inlined_names is not None:
@@ -1953,6 +2004,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
 
         is_primary = (idx == 1)
         is_mirrored = pid in mirrored_urls
+        if is_mirrored:
+            has_mirrored_provider = True
         provider_url = mirrored_urls[pid] if is_mirrored else s["url"]
         provider_interval = int(s.get("provider_interval") or (1800 if is_mirrored else 86400))
         prov = {
@@ -1960,7 +2013,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             "url": provider_url,
             "path": f"./proxy-providers/{pid}.yaml",
             "interval": provider_interval,
-            "proxy": "DIRECT",
+            "proxy": SUB_UPDATE_GROUP_NAME if is_mirrored else "DIRECT",
             "health-check": {
                 "enable": True,
                 "url": DEFAULT_PROBE_URL,
@@ -2035,6 +2088,8 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             "timeout": DEFAULT_TIMEOUT,
             "tolerance": DEFAULT_TOLERANCE,
         }
+        if supports_max_failed_times:
+            auto_grp["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
         select_grp = {
             "name": select_name,
             "type": "select",
@@ -2145,6 +2200,10 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             grp_dict["interval"] = g_def.get("interval", DEFAULT_PRIMARY_INTERVAL)
             grp_dict["timeout"] = g_def.get("timeout", DEFAULT_TIMEOUT)
             grp_dict["tolerance"] = g_def.get("tolerance", DEFAULT_TOLERANCE)
+            if supports_max_failed_times:
+                grp_dict["max-failed-times"] = int(
+                    g_def.get("max-failed-times", DEFAULT_MAX_FAILED_TIMES)
+                )
             if "lazy" in g_def:
                 grp_dict["lazy"] = bool(g_def["lazy"])
             if g_nodes:
@@ -2236,10 +2295,88 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             relay_proxies_summary.append(n)
     relay_proxies_summary.extend(relay_custom_names)
 
+    direct_auto_custom_names = [
+        name for name in plain_relay_custom_names
+        if not is_excluded_from_auto(name, auto_exclude)
+    ]
     auto_custom_names = list(stash_auto_inlined_nodes) + [
         name for name in relay_custom_names
         if not is_excluded_from_auto(name, auto_exclude)
     ]
+
+    # 协议分层自动组（严禁含 auto_exclude 与耗尽/过期订阅；空池时不生成空组避免回落 DIRECT）
+    tiered_auto_groups = []
+    tiered_auto_names = []
+    custom_fb_refs = set()
+    if custom_fallback_def:
+        for p in custom_fallback_def.get("proxies") or []:
+            if isinstance(p, str):
+                custom_fb_refs.add(p)
+    need_tiered_groups = (not custom_fallback_def) or bool(
+        custom_fb_refs & {AUTO_TCP_GROUP_NAME, AUTO_HY2_GROUP_NAME}
+    )
+    if need_tiered_groups:
+        if auto_provider_ids:
+            tcp_grp = {
+                "name": AUTO_TCP_GROUP_NAME,
+                "type": "url-test",
+                "use": list(auto_provider_ids),
+                "exclude-type": AUTO_TCP_EXCLUDE_TYPE,
+                "url": DEFAULT_PROBE_URL,
+                "expected-status": DEFAULT_EXPECTED_STATUS,
+                "interval": DEFAULT_PRIMARY_INTERVAL,
+                "timeout": DEFAULT_TIMEOUT,
+                "tolerance": DEFAULT_TOLERANCE,
+            }
+            hy2_grp = {
+                "name": AUTO_HY2_GROUP_NAME,
+                "type": "url-test",
+                "use": list(auto_provider_ids),
+                "exclude-type": AUTO_HY2_EXCLUDE_TYPE,
+                "lazy": True,
+                "url": DEFAULT_PROBE_URL,
+                "expected-status": DEFAULT_EXPECTED_STATUS,
+                "interval": AUTO_HY2_INTERVAL,
+                "timeout": DEFAULT_TIMEOUT,
+                "tolerance": AUTO_HY2_TOLERANCE,
+            }
+            if supports_max_failed_times:
+                tcp_grp["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+                hy2_grp["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+            tiered_auto_groups.extend([tcp_grp, hy2_grp])
+            tiered_auto_names.extend([AUTO_TCP_GROUP_NAME, AUTO_HY2_GROUP_NAME])
+        else:
+            if stash_auto_tcp_nodes:
+                tcp_grp = {
+                    "name": AUTO_TCP_GROUP_NAME,
+                    "type": "url-test",
+                    "proxies": list(stash_auto_tcp_nodes),
+                    "url": DEFAULT_PROBE_URL,
+                    "expected-status": DEFAULT_EXPECTED_STATUS,
+                    "interval": DEFAULT_PRIMARY_INTERVAL,
+                    "timeout": DEFAULT_TIMEOUT,
+                    "tolerance": DEFAULT_TOLERANCE,
+                }
+                if supports_max_failed_times:
+                    tcp_grp["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+                tiered_auto_groups.append(tcp_grp)
+                tiered_auto_names.append(AUTO_TCP_GROUP_NAME)
+            if stash_auto_hy2_nodes:
+                hy2_grp = {
+                    "name": AUTO_HY2_GROUP_NAME,
+                    "type": "url-test",
+                    "proxies": list(stash_auto_hy2_nodes),
+                    "lazy": True,
+                    "url": DEFAULT_PROBE_URL,
+                    "expected-status": DEFAULT_EXPECTED_STATUS,
+                    "interval": AUTO_HY2_INTERVAL,
+                    "timeout": DEFAULT_TIMEOUT,
+                    "tolerance": AUTO_HY2_TOLERANCE,
+                }
+                if supports_max_failed_times:
+                    hy2_grp["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+                tiered_auto_groups.append(hy2_grp)
+                tiered_auto_names.append(AUTO_HY2_GROUP_NAME)
 
     groups = config.get("proxy-groups", [])
     new_groups = []
@@ -2322,6 +2459,10 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
             g["interval"] = DEFAULT_PRIMARY_INTERVAL
             g["timeout"] = DEFAULT_TIMEOUT
             g["tolerance"] = DEFAULT_TOLERANCE
+            if supports_max_failed_times:
+                g["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+            else:
+                g.pop("max-failed-times", None)
             new_groups.append(g)
             new_groups.extend(sort_groups_by_provider(
                 airport_auto_groups + custom_auto_groups, provider_order))
@@ -2352,7 +2493,7 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                 elif "use" in g and not custom_fallback_def.get("use"):
                     del g["use"]
 
-                for k in ["url", "interval", "timeout", "tolerance", "expected-status", "filter"]:
+                for k in ["url", "interval", "timeout", "tolerance", "expected-status", "filter", "max-failed-times"]:
                     if k in custom_fallback_def:
                         g[k] = custom_fallback_def[k]
                 if "url" not in g:
@@ -2361,19 +2502,31 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                     g["expected-status"] = DEFAULT_EXPECTED_STATUS
                 if "interval" not in g:
                     g["interval"] = DEFAULT_PRIMARY_INTERVAL
-            else:
-                if auto_provider_ids:
-                    g["use"] = auto_provider_ids
-                if auto_custom_names:
-                    g["proxies"] = auto_custom_names.copy()
-                elif auto_provider_ids:
-                    g.pop("proxies", None)
+                if "timeout" not in g:
+                    g["timeout"] = DEFAULT_TIMEOUT
+                if supports_max_failed_times:
+                    if "max-failed-times" not in g:
+                        g["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
                 else:
-                    g["proxies"] = []
+                    g.pop("max-failed-times", None)
+                new_groups.append(g)
+                if tiered_auto_groups:
+                    new_groups.extend(tiered_auto_groups)
+            else:
+                g.pop("use", None)
+                fallback_members = list(tiered_auto_names) + list(direct_auto_custom_names)
+                g["proxies"] = fallback_members
                 g["url"] = DEFAULT_PROBE_URL
                 g["expected-status"] = DEFAULT_EXPECTED_STATUS
                 g["interval"] = DEFAULT_PRIMARY_INTERVAL
-            new_groups.append(g)
+                g["timeout"] = DEFAULT_TIMEOUT
+                if supports_max_failed_times:
+                    g["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+                else:
+                    g.pop("max-failed-times", None)
+                new_groups.append(g)
+                if tiered_auto_groups:
+                    new_groups.extend(tiered_auto_groups)
 
         elif g_name == "🎮 Steam":
             new_groups.append(g)
@@ -2465,6 +2618,22 @@ def build_clash_stash(template_path, profile_data, client_type="clash", runtime_
                 rebuilt_groups.extend(parent_attachments[g_name])
         rebuilt_groups.extend(orphan_mounted)
         new_groups = rebuilt_groups
+
+    # 为镜像 Gist 订阅生成内部更新回退组（绝对不含 auto_exclude 与 proxy-providers，防止循环依赖）
+    if has_mirrored_provider:
+        sub_update_group = {
+            "name": SUB_UPDATE_GROUP_NAME,
+            "type": "fallback",
+            "hidden": True,
+            "url": DEFAULT_PROBE_URL,
+            "expected-status": DEFAULT_EXPECTED_STATUS,
+            "interval": DEFAULT_PRIMARY_INTERVAL,
+            "timeout": DEFAULT_TIMEOUT,
+            "proxies": ["DIRECT"] + list(direct_auto_custom_names),
+        }
+        if supports_max_failed_times:
+            sub_update_group["max-failed-times"] = DEFAULT_MAX_FAILED_TIMES
+        new_groups.append(sub_update_group)
 
     # 保证每个策略组都合法，无空 use 或空 proxies 导致内核崩溃
     for g in new_groups:
@@ -2880,13 +3049,16 @@ def build_ini_based_client(template_path, profile_data, client_type="surge", run
     loon_inlined_all_nodes = []
     loon_sub_nodes_map = {}
     if client_type == "loon":
+        traffic_map = ctx.get("traffic_map") or {}
         for i, s in enumerate(relay_subs, 1):
             if not isinstance(s, dict) or not s.get("url"):
                 continue
             s_name = str(s.get("name") or f"sub_{i}")
             pid = resolve_subscription_pid(s, i)
             emoji = s.get("emoji", "✈️")
-            excluded = is_excluded_from_auto(s_name, auto_exclude)
+            excluded = is_excluded_from_auto(s_name, auto_exclude) or _is_subscription_dead(
+                s, pid, traffic_map
+            )
             inlined_nodes = []
             if should_inline_loon:
                 raw_nodes = fetch_subscription_nodes(s)

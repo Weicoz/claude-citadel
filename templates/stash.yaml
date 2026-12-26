@@ -52,16 +52,18 @@ proxy-groups:
   - 🛟 Fallback
 - name: ⚡ 自动择优
   type: url-test
-  url: http://cp.cloudflare.com/generate_204
+  url: https://www.gstatic.com/generate_204
   expected-status: "204"
-  interval: 90
-  tolerance: 100
+  interval: 60
+  timeout: 3000
+  tolerance: 80
   proxies: []
 - name: 🛟 Fallback
   type: fallback
-  url: http://cp.cloudflare.com/generate_204
+  url: https://www.gstatic.com/generate_204
   expected-status: "204"
-  interval: 90
+  interval: 60
+  timeout: 3000
   proxies: []
 - name: 🌐 海外服务
   type: select

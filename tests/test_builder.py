@@ -497,7 +497,7 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertIn("🛟 Fallback = fallback,⚡ 良心专线 自动择优,⚡ TNT专线 自动择优,⚡ 猫咪云 自动择优,⚡ Amy 自动择优,url=", sr_out)
 
     def test_golden_ratio_health_check_parameters(self):
-        """测试健康检查黄金平衡参数：Cloudflare 204、4000ms 超时、100ms 容差、分级周期与后台温备。"""
+        """测试健康检查参数：HTTPS gstatic 204、3000ms 超时、80ms 容差、60s 主探、max-failed-times=2 与后台温备。"""
         profile = {
             "relays": {
                 "subscriptions": [
@@ -511,12 +511,12 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         clash_cfg = build_clash_stash(self.clash_tpl, profile, "clash")
         providers = clash_cfg["proxy-providers"]
 
-        # 主用机场：90s 探测，后台保活
+        # 主用机场：60s 探测，后台保活
         p_primary = providers[list(providers.keys())[0]]
-        self.assertEqual(p_primary["health-check"]["url"], "http://cp.cloudflare.com/generate_204")
+        self.assertEqual(p_primary["health-check"]["url"], "https://www.gstatic.com/generate_204")
         self.assertEqual(p_primary["health-check"]["expected-status"], "204")
-        self.assertEqual(p_primary["health-check"]["interval"], 90)
-        self.assertEqual(p_primary["health-check"]["timeout"], 4000)
+        self.assertEqual(p_primary["health-check"]["interval"], 60)
+        self.assertEqual(p_primary["health-check"]["timeout"], 3000)
         self.assertFalse(p_primary["health-check"]["lazy"])
 
         # 备用机场：300s 探测，强制温备 (lazy: false)
@@ -524,12 +524,27 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         self.assertEqual(p_standby["health-check"]["interval"], 300)
         self.assertFalse(p_standby["health-check"]["lazy"])
 
-        # 策略组校验：expected-status 与 4000ms
+        # 策略组校验：HTTPS 204、3000ms、80ms 容差、max-failed-times=2
         groups = {g["name"]: g for g in clash_cfg["proxy-groups"]}
         g_auto = groups["⚡ 自动择优"]
-        self.assertEqual(g_auto["url"], "http://cp.cloudflare.com/generate_204")
+        self.assertEqual(g_auto["url"], "https://www.gstatic.com/generate_204")
         self.assertEqual(g_auto["expected-status"], "204")
-        self.assertEqual(g_auto["tolerance"], 100)
+        self.assertEqual(g_auto["interval"], 60)
+        self.assertEqual(g_auto["timeout"], 3000)
+        self.assertEqual(g_auto["tolerance"], 80)
+        self.assertEqual(g_auto["max-failed-times"], 2)
+
+        for g in clash_cfg["proxy-groups"]:
+            if g.get("type") in ("url-test", "fallback"):
+                self.assertEqual(g.get("max-failed-times"), 2, f"{g['name']} 缺少 max-failed-times=2")
+
+        # Stash 不支持 Mihomo 专有 max-failed-times，必须条件省略
+        stash_cfg = build_clash_stash(self.stash_tpl, profile, "stash")
+        for g in stash_cfg["proxy-groups"]:
+            if g.get("type") in ("url-test", "fallback"):
+                self.assertNotIn("max-failed-times", g, f"Stash {g['name']} 不应写入 max-failed-times")
+                self.assertEqual(g["url"], "https://www.gstatic.com/generate_204")
+                self.assertEqual(g["timeout"], 3000)
 
         # 自选节点组校验：不包含自动择优组，纯净展示单节点
         g_select = groups["❤️ 主用机场"]
@@ -1055,19 +1070,32 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                 cfg = build_clash_stash(tpl, profile, client)
                 groups = {g["name"]: g for g in cfg["proxy-groups"]}
 
-                # 全局自动择优与 Fallback：排除 Amy 与 珍贵机场，保留 常规机场 与 未排除手动节点
-                for g_name in ("⚡ 自动择优", "🛟 Fallback"):
-                    g = groups[g_name]
-                    if client == "stash":
-                        self.assertIsNone(g.get("use"))
-                        self.assertEqual(g.get("proxies"), ["[常规机场] 香港-01", "🇯🇵 自建日本直连"])
-                        self.assertNotIn("[珍贵机场] 日本-01", g.get("proxies") or [])
-                    else:
-                        self.assertEqual(g.get("use"), ["sub_1_1"] if "sub_1_1" in cfg["proxy-providers"] else [
-                            pid for pid in cfg["proxy-providers"] if pid.endswith("_1")
-                        ])
-                        self.assertEqual(g.get("proxies"), ["🇯🇵 自建日本直连"])
-                    self.assertNotIn("[Amy] 🇭🇰 香港 01", g.get("proxies") or [])
+                # 全局自动择优、协议分层自动组与 Fallback：排除 Amy 与 珍贵机场，保留 常规机场 与 未排除手动节点
+                g_auto = groups["⚡ 自动择优"]
+                g_fb = groups["🛟 Fallback"]
+                if client == "stash":
+                    self.assertIsNone(g_auto.get("use"))
+                    self.assertEqual(g_auto.get("proxies"), ["[常规机场] 香港-01", "🇯🇵 自建日本直连"])
+                    self.assertNotIn("[珍贵机场] 日本-01", g_auto.get("proxies") or [])
+                    self.assertEqual(groups["⚡ 中转 TCP 择优"].get("proxies"), ["[常规机场] 香港-01"])
+                    self.assertNotIn("⚡ 中转 Hy2 择优", groups)
+                    self.assertEqual(g_fb.get("proxies"), ["⚡ 中转 TCP 择优", "🇯🇵 自建日本直连"])
+                else:
+                    expected_use = ["sub_1_1"] if "sub_1_1" in cfg["proxy-providers"] else [
+                        pid for pid in cfg["proxy-providers"] if pid.endswith("_1")
+                    ]
+                    self.assertEqual(g_auto.get("use"), expected_use)
+                    self.assertEqual(g_auto.get("proxies"), ["🇯🇵 自建日本直连"])
+                    self.assertEqual(groups["⚡ 中转 TCP 择优"].get("use"), expected_use)
+                    self.assertEqual(groups["⚡ 中转 Hy2 择优"].get("use"), expected_use)
+                    self.assertNotIn("use", g_fb)
+                    self.assertEqual(
+                        g_fb.get("proxies"),
+                        ["⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优", "🇯🇵 自建日本直连"],
+                    )
+                for g_name in ("⚡ 自动择优", "⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优", "🛟 Fallback"):
+                    if g_name in groups:
+                        self.assertNotIn("[Amy] 🇭🇰 香港 01", groups[g_name].get("proxies") or [])
 
                 # 出口链路自动择优与 Fallback：排除 Amy 与 珍贵机场链路，保留原出口与未排除链路
                 for g_name in ("⚡ 波特兰 SOCKS5 自动择优", "🛟 波特兰 SOCKS5 Fallback"):
@@ -1106,9 +1134,11 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
         }
         cfg_clean = build_clash_stash(self.clash_tpl, only_amy_custom, "clash")
         groups_clean = {g["name"]: g for g in cfg_clean["proxy-groups"]}
-        for g_name in ("⚡ 自动择优", "🛟 Fallback"):
+        for g_name in ("⚡ 自动择优", "⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优"):
             self.assertEqual(groups_clean[g_name]["use"], ["nvenix_1"])
             self.assertNotIn("proxies", groups_clean[g_name])
+        self.assertNotIn("use", groups_clean["🛟 Fallback"])
+        self.assertEqual(groups_clean["🛟 Fallback"]["proxies"], ["⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优"])
 
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".yaml", delete=False) as f:
             yaml.dump(cfg_clean, f, allow_unicode=True, sort_keys=False)
@@ -1839,12 +1869,15 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
             # miaona(80G) - nvenix(40G) = 40G >= 15G -> miaona 跃升至 nvenix 之前
             self.assertEqual(ctx["effective_order"], ["miaona", "nvenix", "amy"])
 
-            # 1. Clash 端：保留 provider，Fallback use 按 miaona -> nvenix 排序，组名带 (已用/总流量/比例%) 且 Game 引用自动同步
+            # 1. Clash 端：保留 provider，协议分层自动组 use 按 miaona -> nvenix 排序，组名带 (已用/总流量/比例%) 且 Game 引用自动同步
             clash = build_clash_stash(self.clash_tpl, profile, "clash", runtime_ctx=ctx)
             c_groups = {g["name"]: g for g in clash["proxy-groups"]}
             self.assertIn("🐱 miaona (20/100G/20%)", c_groups)
             self.assertIn("💠 nvenix (160/200G/80%)", c_groups)
-            self.assertEqual(c_groups["🛟 Fallback"]["use"], ["miaona_1", "nvenix_2"])
+            self.assertEqual(c_groups["⚡ 自动择优"]["use"], ["miaona_1", "nvenix_2"])
+            self.assertEqual(c_groups["⚡ 中转 TCP 择优"]["use"], ["miaona_1", "nvenix_2"])
+            self.assertEqual(c_groups["⚡ 中转 Hy2 择优"]["use"], ["miaona_1", "nvenix_2"])
+            self.assertEqual(c_groups["🛟 Fallback"]["proxies"], ["⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优"])
             self.assertEqual(c_groups["🕹️ Game"]["proxies"][:2], ["🐱 miaona (20/100G/20%)", "💠 nvenix (160/200G/80%)"])
 
             # 2. Stash 端：订阅节点直接内联到 proxies 并带 [机场名] 前缀，无公告假节点、无残留 proxy-providers
@@ -1855,7 +1888,9 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
             self.assertFalse(any("剩余流量" in n or "工单" in n for n in s_proxy_names))
             self.assertEqual(stash["proxy-providers"], {})
             s_groups = {g["name"]: g for g in stash["proxy-groups"]}
-            self.assertEqual(s_groups["🛟 Fallback"]["proxies"], ["[miaona] 🇯🇵 日本01", "[nvenix] 🇭🇰 香港01"])
+            self.assertEqual(s_groups["⚡ 中转 TCP 择优"]["proxies"], ["[miaona] 🇯🇵 日本01", "[nvenix] 🇭🇰 香港01"])
+            self.assertNotIn("⚡ 中转 Hy2 择优", s_groups)
+            self.assertEqual(s_groups["🛟 Fallback"]["proxies"], ["⚡ 中转 TCP 择优"])
             self.assertEqual(s_groups["🐱 miaona (20/100G/20%)"]["proxies"], ["[miaona] 🇯🇵 日本01"])
             self.assertEqual(s_groups["💠 nvenix (160/200G/80%)"]["proxies"], ["[nvenix] 🇭🇰 香港01"])
             self.assertIn("[nvenix] 🇭🇰 香港01", s_groups["🇭🇰 香港节点"]["proxies"])
@@ -3009,6 +3044,248 @@ class TestClaudeCitadelBuilder(unittest.TestCase):
                         self.assertIn("static=🕹️ Game, 🔀 中转节点, 🇺🇸 海外出口, direct", out)
                     else:
                         self.assertIn("🕹️ Game = select, 🔀 中转节点, 🇺🇸 海外出口, DIRECT", out)
+
+    def test_plan_b_failover_protocol_tiers_dead_sub_exclusion_and_mirror_update_group(self):
+        """方案 B：耗尽/过期订阅踢出自动池、镜像订阅走 🔄 订阅更新、协议分层自动组与 Fallback 固定顺序且零 Amy。"""
+        from unittest import mock
+        import build as build_module
+
+        direct_node_name = "[DirectVPS] 🇺🇸 美国直连"
+        profile = {
+            "relays": {
+                "order": ["vpn07", "miaona", "expired_air", "Amy"],
+                "exclude_from_auto": ["Amy"],
+                "subscriptions": [
+                    {
+                        "name": "vpn07",
+                        "emoji": "🛰️",
+                        "id": "relay_vpn07_3",
+                        "url": "https://primary.demo.invalid/sub?token=tok",
+                        "mirror_to_gist": True,
+                    },
+                    {
+                        "name": "miaona",
+                        "emoji": "🐱",
+                        "url": "https://miaona.demo.invalid/sub?token=tok2",
+                    },
+                    {
+                        "name": "expired_air",
+                        "emoji": "⏰",
+                        "url": "https://expired.demo.invalid/sub?token=tok3",
+                    },
+                ],
+                "custom_proxies": [
+                    {
+                        "name": "[Amy] 🇭🇰 香港 01",
+                        "type": "anytls",
+                        "server": "amy.demo.invalid",
+                        "port": 443,
+                        "password": "pw",
+                    },
+                    {
+                        "name": direct_node_name,
+                        "type": "ss",
+                        "server": "198.51.100.77",
+                        "port": 8388,
+                        "cipher": "aes-256-gcm",
+                        "password": "pw",
+                        "clients": ["clash", "clash-mobile", "stash", "loon"],
+                    },
+                ],
+            }
+        }
+        ctx = {
+            "effective_order": ["vpn07", "miaona", "expired_air", "amy"],
+            "traffic_map": {
+                "vpn07": {"used_gb": 10.0, "remaining_gb": 190.0, "total_gb": 200.0, "exhausted": False, "expired": False},
+                "miaona": {"used_gb": 100.0, "remaining_gb": 0.0, "total_gb": 100.0, "exhausted": True, "expired": False},
+                "expired_air": {"used_gb": 20.0, "remaining_gb": 80.0, "total_gb": 100.0, "exhausted": False, "expired": True},
+            },
+            "mirrored_provider_urls": {
+                "relay_vpn07_3": "https://gist.githubusercontent.com/DemoOwner/abc123/raw/provider-relay_vpn07_3.yaml",
+            },
+            "inline_subs": False,
+        }
+
+        for client in ("clash", "clash-mobile"):
+            with self.subTest(client=client):
+                cfg = build_clash_stash(self.clash_tpl, profile, client, runtime_ctx=ctx)
+                provs = cfg["proxy-providers"]
+                groups = {g["name"]: g for g in cfg["proxy-groups"]}
+
+                # 1. 镜像订阅走 🔄 订阅更新，非镜像保持 DIRECT
+                self.assertEqual(provs["relay_vpn07_3"]["proxy"], "🔄 订阅更新")
+                self.assertEqual(provs["miaona_2"]["proxy"], "DIRECT")
+                self.assertEqual(provs["expired_air_3"]["proxy"], "DIRECT")
+
+                # 2. 🔄 订阅更新 仅含 DIRECT + 静态直连，无 use、无 Amy、hidden: true、max-failed-times: 2
+                upd = groups["🔄 订阅更新"]
+                self.assertEqual(upd["type"], "fallback")
+                self.assertIs(upd["hidden"], True)
+                self.assertNotIn("use", upd)
+                self.assertEqual(upd["proxies"], ["DIRECT", direct_node_name])
+                self.assertEqual(upd["url"], "https://www.gstatic.com/generate_204")
+                self.assertEqual(upd["expected-status"], "204")
+                self.assertEqual(upd["interval"], 60)
+                self.assertEqual(upd["timeout"], 3000)
+                self.assertEqual(upd["max-failed-times"], 2)
+
+                # 3. 耗尽 miaona_2 与过期 expired_air_3 不入自动池，但保留在手动中转组与地区组
+                self.assertEqual(groups["🔀 中转节点"]["use"], ["relay_vpn07_3", "miaona_2", "expired_air_3"])
+                self.assertEqual(groups["⚡ 自动择优"]["use"], ["relay_vpn07_3"])
+                self.assertEqual(groups["⚡ 中转 TCP 择优"]["use"], ["relay_vpn07_3"])
+                self.assertEqual(groups["⚡ 中转 Hy2 择优"]["use"], ["relay_vpn07_3"])
+
+                # 4. 协议分层自动组精确参数
+                tcp_grp = groups["⚡ 中转 TCP 择优"]
+                self.assertEqual(tcp_grp["type"], "url-test")
+                self.assertEqual(tcp_grp["exclude-type"], "hysteria2")
+                self.assertEqual(tcp_grp["interval"], 60)
+                self.assertEqual(tcp_grp["timeout"], 3000)
+                self.assertEqual(tcp_grp["tolerance"], 80)
+                self.assertEqual(tcp_grp["max-failed-times"], 2)
+
+                hy2_grp = groups["⚡ 中转 Hy2 择优"]
+                self.assertEqual(hy2_grp["type"], "url-test")
+                self.assertEqual(hy2_grp["exclude-type"], "anytls|vless|ss|vmess|trojan")
+                self.assertIs(hy2_grp["lazy"], True)
+                self.assertEqual(hy2_grp["interval"], 120)
+                self.assertEqual(hy2_grp["timeout"], 3000)
+                self.assertEqual(hy2_grp["tolerance"], 100)
+                self.assertEqual(hy2_grp["max-failed-times"], 2)
+
+                # 5. Fallback 固定三层顺序，无 use，无 Amy，且不新增额外业务组
+                fb = groups["🛟 Fallback"]
+                self.assertEqual(fb["type"], "fallback")
+                self.assertNotIn("use", fb)
+                self.assertEqual(fb["proxies"], ["⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优", direct_node_name])
+                self.assertEqual(fb["interval"], 60)
+                self.assertEqual(fb["timeout"], 3000)
+                self.assertEqual(fb["max-failed-times"], 2)
+
+                for forbidden_group in ("🛠️ Dev/GitHub", "🛟 Dev Fallback"):
+                    self.assertNotIn(forbidden_group, groups)
+                for auto_name in ("⚡ 自动择优", "⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优", "🛟 Fallback", "🔄 订阅更新"):
+                    g = groups[auto_name]
+                    self.assertFalse(
+                        any("amy" in str(x).lower() for x in (g.get("proxies") or []) + (g.get("use") or [])),
+                        f"{auto_name} 严禁包含 Amy",
+                    )
+
+                with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                    yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                    tmp_path = Path(tmp.name)
+                try:
+                    self.assertTrue(validate_with_mihomo(tmp_path), f"{client} mihomo -t 校验失败")
+                finally:
+                    tmp_path.unlink(missing_ok=True)
+
+        # 6. Stash 内联模式：按协议拆分 TCP 与 Hy2，跳过耗尽/过期订阅，且不写 max-failed-times
+        fake_nodes = {
+            "https://primary.demo.invalid/sub?token=tok": [
+                {"name": "香港 AnyTLS 01", "type": "anytls", "server": "hk1.demo.invalid", "port": 443, "password": "pw"},
+                {"name": "日本 Hy2 01", "type": "hysteria2", "server": "jp1.demo.invalid", "port": 443, "password": "pw", "sni": "demo.invalid"},
+            ],
+            "https://miaona.demo.invalid/sub?token=tok2": [
+                {"name": "香港耗尽 01", "type": "ss", "server": "mn1.demo.invalid", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+            ],
+            "https://expired.demo.invalid/sub?token=tok3": [
+                {"name": "美国过期 01", "type": "ss", "server": "ex1.demo.invalid", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+            ],
+        }
+        stash_ctx = dict(ctx, inline_subs=True)
+        with mock.patch.object(build_module, "fetch_subscription_nodes", side_effect=lambda s, timeout=30: fake_nodes.get(s["url"])):
+            stash_cfg = build_clash_stash(self.stash_tpl, profile, "stash", runtime_ctx=stash_ctx)
+        s_groups = {g["name"]: g for g in stash_cfg["proxy-groups"]}
+        self.assertEqual(s_groups["⚡ 中转 TCP 择优"]["proxies"], ["[vpn07] 香港 AnyTLS 01"])
+        self.assertEqual(s_groups["⚡ 中转 Hy2 择优"]["proxies"], ["[vpn07] 日本 Hy2 01"])
+        self.assertEqual(s_groups["🛟 Fallback"]["proxies"], ["⚡ 中转 TCP 择优", "⚡ 中转 Hy2 择优", direct_node_name])
+        for g in stash_cfg["proxy-groups"]:
+            self.assertNotIn("max-failed-times", g)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+            yaml.dump(stash_cfg, tmp, allow_unicode=True, sort_keys=False)
+            tmp_path = Path(tmp.name)
+        try:
+            self.assertTrue(validate_with_mihomo(tmp_path), "stash mihomo -t 校验失败")
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    def test_plan_b_empty_auto_pool_and_all_exhausted_boundaries(self):
+        """所有订阅均耗尽/过期或无订阅时，不生成空池协议组，Fallback 平滑退化并通过 mihomo -t。"""
+        base_subs = [
+            {"name": "miaona", "emoji": "🐱", "url": "https://miaona.demo.invalid/sub"},
+        ]
+        dead_ctx = {
+            "traffic_map": {
+                "miaona": {"used_gb": 100.0, "remaining_gb": 0.0, "total_gb": 100.0, "exhausted": True, "expired": False},
+            },
+        }
+
+        # 场景 1：全部订阅耗尽，但有非排除静态直连节点 -> Fallback 直落静态直连（不混入空组/DIRECT 截胡）
+        p_with_static = {
+            "relays": {
+                "exclude_from_auto": ["Amy"],
+                "subscriptions": base_subs,
+                "custom_proxies": [
+                    {"name": "[Amy] 🇭🇰 香港 01", "type": "ss", "server": "198.51.100.2", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+                    {"name": "[DirectVPS] 🇺🇸 直连", "type": "ss", "server": "198.51.100.3", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+                ],
+            }
+        }
+        cfg1 = build_clash_stash(self.clash_tpl, p_with_static, "clash", runtime_ctx=dead_ctx)
+        g1 = {g["name"]: g for g in cfg1["proxy-groups"]}
+        self.assertNotIn("⚡ 中转 TCP 择优", g1)
+        self.assertNotIn("⚡ 中转 Hy2 择优", g1)
+        self.assertEqual(g1["🛟 Fallback"]["proxies"], ["[DirectVPS] 🇺🇸 直连"])
+        self.assertEqual(g1["⚡ 自动择优"]["proxies"], ["[DirectVPS] 🇺🇸 直连"])
+        self.assertNotIn("use", g1["⚡ 自动择优"])
+        self.assertEqual(g1["🔀 中转节点"]["use"], ["miaona_1"])
+
+        # 场景 2：全部订阅耗尽且无任何非排除静态节点 -> 兜底 DIRECT，无空列表
+        p_empty_auto = {
+            "relays": {
+                "exclude_from_auto": ["Amy"],
+                "subscriptions": base_subs,
+                "custom_proxies": [
+                    {"name": "[Amy] 🇭🇰 香港 01", "type": "ss", "server": "198.51.100.2", "port": 8388, "cipher": "aes-256-gcm", "password": "pw"},
+                ],
+            }
+        }
+        cfg2 = build_clash_stash(self.clash_tpl, p_empty_auto, "clash", runtime_ctx=dead_ctx)
+        g2 = {g["name"]: g for g in cfg2["proxy-groups"]}
+        self.assertNotIn("⚡ 中转 TCP 择优", g2)
+        self.assertNotIn("⚡ 中转 Hy2 择优", g2)
+        self.assertEqual(g2["🛟 Fallback"]["proxies"], ["DIRECT"])
+        self.assertEqual(g2["⚡ 自动择优"]["proxies"], ["DIRECT"])
+
+        for label, cfg in (("with_static", cfg1), ("empty_auto", cfg2)):
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+                yaml.dump(cfg, tmp, allow_unicode=True, sort_keys=False)
+                tmp_path = Path(tmp.name)
+            try:
+                self.assertTrue(validate_with_mihomo(tmp_path), f"{label} mihomo -t 校验失败")
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+    def test_server_prefix_supports_rfc1123_digit_leading_domains(self):
+        """_DOMAIN_SERVER_RE 兼容 RFC 1123 数字开头域名，apply_server_prefix 正确覆盖并跳过 IP/非法主机。"""
+        import build as build_module
+
+        cases = [
+            ("01.hk.demo.invalid", "app.01.hk.demo.invalid"),
+            ("7node.demo.invalid", "app.7node.demo.invalid"),
+            ("1.co", "app.1.co"),
+            ("app.01.hk.demo.invalid", "app.01.hk.demo.invalid"),
+            ("198.51.100.8", "198.51.100.8"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("-bad.demo.invalid", "-bad.demo.invalid"),
+            ("localhost", "localhost"),
+        ]
+        for raw_server, expected in cases:
+            with self.subTest(server=raw_server):
+                node = {"name": "test", "type": "hysteria2", "server": raw_server}
+                build_module.apply_server_prefix(node, "app.")
+                self.assertEqual(node["server"], expected)
 
 
 if __name__ == "__main__":
